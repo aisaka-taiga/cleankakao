@@ -7,17 +7,18 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use log::{debug, warn};
-use windows::Win32::Foundation::{HWND, WAIT_FAILED, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{HWND, LPARAM, WAIT_FAILED, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, MSG,
-    MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    CHILDID_SELF, CURSORINFO, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND,
+    EVENT_SYSTEM_MOVESIZESTART, GetCursorInfo, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, LoadCursorW,
+    MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, PostThreadMessageW,
+    QS_ALLINPUT, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NULL,
 };
 
 use crate::adblocker::AdBlocker;
-use crate::win32::{class_name, window_text};
+use crate::win32::{class_name, is_qt6_window_class, window_text};
 
 const EVENT_LOOP_WAIT: Duration = Duration::from_millis(50);
 const PID_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -26,6 +27,7 @@ const RESTORE_BURST_INTERVAL: Duration = Duration::from_millis(75);
 
 thread_local! {
     static EVENT_PENDING: Cell<bool> = const { Cell::new(false) };
+    static QT_VERTICAL_RESIZE: Cell<Option<(HWND, bool)>> = const { Cell::new(None) };
 }
 
 pub fn start_reapply_worker(
@@ -33,10 +35,16 @@ pub fn start_reapply_worker(
     blocking_enabled: Arc<AtomicBool>,
     kakaotalk_pid: Arc<Mutex<Option<u32>>>,
     app_running: Arc<AtomicBool>,
+    tray_thread: u32,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("window-event-reapply".into())
         .spawn(move || {
+            let sync = || {
+                sync_adblocker_state(&adblocker, &blocking_enabled, &kakaotalk_pid);
+                // SAFETY: This posts a no-op to wake the tray GUI thread so its outline follows the crop.
+                let _ = unsafe { PostThreadMessageW(tray_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+            };
             let mut hooks: Option<WinEventHooks> = None;
             let mut last_pid_refresh = Instant::now() - PID_REFRESH_INTERVAL;
             let mut burst_until: Option<Instant> = None;
@@ -60,7 +68,7 @@ pub fn start_reapply_worker(
                         hooks = desired_pid.and_then(install_hooks);
                         clear_event_pending();
                         if desired_pid.is_some() {
-                            sync_adblocker_state(&adblocker, &blocking_enabled, &kakaotalk_pid);
+                            sync();
                         }
                         burst_until = hooks
                             .as_ref()
@@ -78,13 +86,13 @@ pub fn start_reapply_worker(
 
                 if take_event_pending() {
                     debug!("KakaoTalk window event observed; syncing ad blocker state");
-                    sync_adblocker_state(&adblocker, &blocking_enabled, &kakaotalk_pid);
+                    sync();
                     burst_until = Some(Instant::now() + RESTORE_BURST_DURATION);
                     continue;
                 }
 
                 if burst_until.is_some_and(|deadline| Instant::now() < deadline) {
-                    sync_adblocker_state(&adblocker, &blocking_enabled, &kakaotalk_pid);
+                    sync();
                 } else {
                     burst_until = None;
                 }
@@ -99,6 +107,9 @@ fn sync_adblocker_state(
     kakaotalk_pid: &Mutex<Option<u32>>,
 ) {
     if let Ok(mut adblocker) = adblocker.lock() {
+        if let Some((hwnd, resizing)) = QT_VERTICAL_RESIZE.with(|event| event.take()) {
+            adblocker.set_qt_vertical_resize(hwnd, resizing);
+        }
         if blocking_enabled.load(Ordering::Acquire) {
             let pid = *kakaotalk_pid.lock().unwrap();
             if let Some(pid) = pid {
@@ -168,6 +179,7 @@ fn install_hooks(pid: u32) -> Option<WinEventHooks> {
     let ranges = [
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         (EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND),
+        (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
         (EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
     ];
@@ -222,9 +234,34 @@ unsafe extern "system" fn win_event_proc(
     if idobject != OBJID_WINDOW.0 || idchild != CHILDID_SELF as i32 {
         return;
     }
+    if matches!(event, EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND)
+        && is_qt6_window_class(&class_name(hwnd))
+    {
+        let resizing = event == EVENT_SYSTEM_MOVESIZESTART && vertical_resize_cursor();
+        QT_VERTICAL_RESIZE.with(|pending| pending.set(Some((hwnd, resizing))));
+        set_event_pending();
+        return;
+    }
     if should_reapply_for_event(event, hwnd) {
         set_event_pending();
     }
+}
+
+fn vertical_resize_cursor() -> bool {
+    let mut cursor = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The cursor query writes to an initialized CURSORINFO structure.
+    if unsafe { GetCursorInfo(&mut cursor) }.is_err() {
+        return false;
+    }
+    [IDC_SIZENS, IDC_SIZENWSE, IDC_SIZENESW]
+        .into_iter()
+        .any(|kind| {
+            // SAFETY: With no module handle, these identifiers load shared system cursors.
+            unsafe { LoadCursorW(None, kind) }.is_ok_and(|handle| handle == cursor.hCursor)
+        })
 }
 
 fn should_reapply_for_event(event: u32, hwnd: HWND) -> bool {
@@ -247,7 +284,8 @@ fn is_relevant_kakaotalk_window(hwnd: HWND) -> bool {
     if matches!(
         class.as_str(),
         "EVA_Window" | "EVA_Window_Dblclk" | "EVA_ChildWindow"
-    ) || class.starts_with("Chrome_RenderWidgetHost")
+    ) || is_qt6_window_class(&class)
+        || class.starts_with("Chrome_RenderWidgetHost")
         || class.starts_with("Chrome_WidgetWin")
         || class == "Chrome Legacy Window"
     {

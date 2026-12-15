@@ -1,7 +1,7 @@
 // KakaoTalk process discovery and lifecycle watching.
 
 use crate::config::Config;
-use crate::constants::KAKAOTALK_EXE;
+use crate::constants::KakaoTalkClient;
 use log::{debug, info, warn};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -13,7 +13,7 @@ use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
 use windows::core::{PCWSTR, w};
 
 const MAIN_HWND_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -192,8 +192,7 @@ fn sleep_while_running(duration: Duration, app_running: &AtomicBool) -> bool {
     }
 }
 
-/// Locate the KakaoTalk.exe PID via a Toolhelp32 process snapshot. Returns
-/// `None` when KakaoTalk is not running or the snapshot call fails.
+/// Locate the UI process, preferring Qt6 if both executable names are running.
 pub fn find_kakaotalk_process() -> Option<u32> {
     // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` is documented
     // to return a system-wide process snapshot HANDLE that the caller owns
@@ -221,9 +220,21 @@ pub fn find_kakaotalk_process() -> Option<u32> {
     // block. `entry` is fully initialised with the correct `dwSize`.
     if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
         loop {
-            if exe_name_matches(&entry.szExeFile, KAKAOTALK_EXE) {
-                found = Some(entry.th32ProcessID);
-                break;
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            match KakaoTalkClient::from_exe_name(&String::from_utf16_lossy(&entry.szExeFile[..len]))
+            {
+                Some(KakaoTalkClient::Qt6) => {
+                    found = Some(entry.th32ProcessID);
+                    break;
+                }
+                Some(KakaoTalkClient::Legacy) if found.is_none() => {
+                    found = Some(entry.th32ProcessID)
+                }
+                _ => {}
             }
             // SAFETY: Same invariants as Process32FirstW. The iteration
             // terminates when Process32NextW returns Err (typically
@@ -242,12 +253,6 @@ pub fn find_kakaotalk_process() -> Option<u32> {
     found
 }
 
-fn exe_name_matches(buf: &[u16], target: &str) -> bool {
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let name = String::from_utf16_lossy(&buf[..len]);
-    name.eq_ignore_ascii_case(target)
-}
-
 /// Find the KakaoTalk main window by one of its localised titles and confirm
 /// it belongs to `pid`. Returns `None` if the window has not been created yet
 /// (process exists, UI not up) or if the matching window belongs to some
@@ -256,24 +261,21 @@ pub fn find_kakaotalk_main_hwnd(pid: u32) -> Option<HWND> {
     let titles: [PCWSTR; 3] = [w!("카카오톡"), w!("KakaoTalk"), w!("カカオトーク")];
 
     for title in titles {
-        // SAFETY: `title` is a static null-terminated UTF-16 literal produced
-        // by the `w!` macro and lives for the whole program. `PCWSTR::null()`
-        // for the class name is the documented "any class" sentinel for
-        // FindWindowW. The call has no aliasing or mutation requirements.
-        let hwnd = match unsafe { FindWindowW(PCWSTR::null(), title) } {
-            Ok(h) => h,
-            Err(_) => continue,
-        };
+        let mut previous = None;
+        // SAFETY: `title` is static UTF-16. With no parent or class, the
+        // search walks top-level windows of any class with this title.
+        while let Ok(hwnd) = unsafe { FindWindowExW(None, previous, PCWSTR::null(), title) } {
+            let mut owner_pid: u32 = 0;
+            // SAFETY: `hwnd` was just returned non-null by FindWindowExW and is
+            // valid for the duration of this call. `owner_pid` is a live stack
+            // u32 that GetWindowThreadProcessId writes through the optional out
+            // pointer.
+            let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
 
-        let mut owner_pid: u32 = 0;
-        // SAFETY: `hwnd` was just returned non-null by FindWindowW and is
-        // valid for the duration of this call. `owner_pid` is a live stack
-        // u32 that GetWindowThreadProcessId writes through the optional out
-        // pointer.
-        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
-
-        if owner_pid == pid {
-            return Some(hwnd);
+            if owner_pid == pid {
+                return Some(hwnd);
+            }
+            previous = Some(hwnd);
         }
     }
     None
@@ -291,7 +293,7 @@ mod tests {
     fn find_kakaotalk_process_live() {
         let pid = find_kakaotalk_process();
         println!("find_kakaotalk_process() = {pid:?}");
-        let pid = pid.expect("KakaoTalk.exe not found — is it running?");
+        let pid = pid.expect("KakaoTalk UI process not found — is it running?");
 
         let hwnd = find_kakaotalk_main_hwnd(pid);
         println!("find_kakaotalk_main_hwnd({pid}) = {hwnd:?}");

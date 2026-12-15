@@ -5,6 +5,8 @@
 
 CleanKakao는 Windows용 KakaoTalk의 배너 및 팝업 광고를 없애주는 시스템 트레이 앱입니다.
 
+Qt6 카카오톡(`KakaoTalkUI.exe`)에서는 메인 창 하단 배너와 빈칸을 함께 숨깁니다. 위쪽 또는 아래쪽 가장자리를 드래그하면 창 높이를 바꿀 수 있습니다. 트레이에서 배너 차단을 끄거나 CleanKakao를 종료하면 원래 창으로 돌아갑니다.
+
 ## 스크린샷
 
 <img width="600" alt="cleankakao" src="https://github.com/user-attachments/assets/7063895d-1c4e-4ea9-a418-f872f47ebeb0" />

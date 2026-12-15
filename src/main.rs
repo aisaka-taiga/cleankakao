@@ -7,12 +7,14 @@ mod config;
 mod constants;
 mod ico;
 mod process_watcher;
+mod resize_grip;
 mod tray;
 mod ui;
 mod update_install;
 mod updater;
 mod win32;
 mod window_events;
+mod window_outline;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -24,8 +26,10 @@ use adblocker::AdBlocker;
 use config::Config;
 use log::{error, warn};
 use process_watcher::ProcessWatcher;
+use resize_grip::{ResizeEdge, ResizeGrip};
 use tray::{Tray, TrayEvent};
 use updater::{DEFAULT_UPDATE_CHECK_INTERVAL, UpdateChecker};
+use window_outline::WindowOutline;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, WAIT_FAILED,
     WAIT_TIMEOUT,
@@ -34,7 +38,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostQuitMessage,
     QS_ALLINPUT, TranslateMessage, WM_QUIT,
@@ -133,6 +137,8 @@ fn main() {
         Arc::clone(&blocking_enabled),
         Arc::clone(&kakaotalk_pid),
         Arc::clone(&app_running),
+        // SAFETY: This thread owns the tray and its message queue.
+        unsafe { GetCurrentThreadId() },
     );
     let _config_reload_worker =
         start_config_reload_worker(loaded_config, config_updates, Arc::clone(&app_running));
@@ -245,6 +251,16 @@ fn run_message_loop(
     app_running: Arc<AtomicBool>,
 ) {
     let mut should_quit = false;
+    let mut resize_grips = [ResizeEdge::Top, ResizeEdge::Bottom].map(|edge| {
+        ResizeGrip::new(edge)
+            .map_err(|error| {
+                warn!("could not initialize the KakaoTalk {edge:?} resize grip: {error}")
+            })
+            .ok()
+    });
+    let mut outline = WindowOutline::new()
+        .map_err(|error| warn!("could not initialize the KakaoTalk outline: {error}"))
+        .ok();
 
     while !should_quit && app_running.load(Ordering::Acquire) {
         drain_tray_events(
@@ -257,6 +273,22 @@ fn run_message_loop(
             &mut should_quit,
         );
         drain_config_updates(config_updates, tray, &config, &adblocker, &blocking_enabled);
+
+        let frame = if !blocking_enabled.load(Ordering::Acquire) || should_quit {
+            Ok(None)
+        } else {
+            adblocker
+                .try_lock()
+                .map(|blocker| blocker.qt_visible_frame())
+        };
+        if let Ok(frame) = frame {
+            if let Some(outline) = &mut outline {
+                outline.sync(frame);
+            }
+            for grip in resize_grips.iter_mut().flatten() {
+                grip.sync(frame);
+            }
+        }
 
         // SAFETY: We wait for any queued GUI message, with no object handles.
         let wait =
@@ -286,6 +318,8 @@ fn run_message_loop(
     }
 
     app_running.store(false, Ordering::Release);
+    drop(outline);
+    drop(resize_grips);
     restore_adblocker(&adblocker);
 }
 
