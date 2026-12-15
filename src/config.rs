@@ -11,6 +11,7 @@ pub struct Config {
     pub ad_block_popup: bool,
     pub auto_start: bool,
     pub check_update: bool,
+    pub auto_install_updates: bool,
     pub poll_interval_ms: u64,
     pub startup_delay_ms: u64,
 }
@@ -22,6 +23,7 @@ impl Default for Config {
             ad_block_popup: true,
             auto_start: false,
             check_update: true,
+            auto_install_updates: false,
             poll_interval_ms: 1000,
             startup_delay_ms: 1000,
         }
@@ -131,6 +133,7 @@ auto_start = true
         assert!(loaded.ad_block_popup);
         assert!(loaded.auto_start);
         assert!(loaded.check_update);
+        assert!(!loaded.auto_install_updates);
         assert_eq!(loaded.poll_interval_ms, 1000);
         assert_eq!(loaded.startup_delay_ms, 1000);
     }
@@ -152,6 +155,7 @@ auto_start = true
             ad_block_popup: false,
             auto_start: true,
             check_update: false,
+            auto_install_updates: true,
             poll_interval_ms: 2500,
             startup_delay_ms: 1500,
         };

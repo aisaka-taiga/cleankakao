@@ -146,6 +146,8 @@ fn main() {
         DEFAULT_UPDATE_CHECK_INTERVAL,
         Arc::clone(&config),
         Arc::clone(&app_running),
+        args.iter()
+            .any(|arg| arg == update_install::AUTO_ROLLBACK_FLAG),
     );
 
     if args.iter().any(|arg| arg == "--updated") {

@@ -28,6 +28,25 @@ static SETTINGS_INPUT: Mutex<Option<ChildStdin>> = Mutex::new(None);
 static UPDATE_CHECK_REQUESTED: AtomicBool = AtomicBool::new(false);
 const CHECK_UPDATES_REQUEST: &str = "check-updates";
 
+pub struct SettingsSlot;
+
+impl Drop for SettingsSlot {
+    fn drop(&mut self) {
+        SETTINGS_OPEN.store(false, Ordering::Release);
+    }
+}
+
+pub fn settings_open() -> bool {
+    SETTINGS_OPEN.load(Ordering::Acquire)
+}
+
+pub fn reserve_settings_slot() -> Option<SettingsSlot> {
+    SETTINGS_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()?;
+    Some(SettingsSlot)
+}
+
 fn send_update_request(input: &mut impl Write) -> std::io::Result<()> {
     writeln!(input, "{CHECK_UPDATES_REQUEST}")?;
     input.flush()
@@ -61,7 +80,7 @@ pub(super) fn take_update_request() -> bool {
 /// Spawn settings or forward an explicit check to the existing child over its
 /// stdin pipe. The pipe remains usable while the child starts its iced runtime.
 pub fn open_settings_window(config: Arc<RwLock<Config>>, check_updates: bool) {
-    if SETTINGS_OPEN.swap(true, Ordering::AcqRel) {
+    let Some(slot) = reserve_settings_slot() else {
         if check_updates {
             match SETTINGS_INPUT.lock() {
                 Ok(mut input) => {
@@ -77,13 +96,12 @@ pub fn open_settings_window(config: Arc<RwLock<Config>>, check_updates: bool) {
             info!("settings window already open; ignoring duplicate request");
         }
         return;
-    }
+    };
 
     let exe = match std::env::current_exe() {
         Ok(path) => path,
         Err(e) => {
             warn!("settings: failed to resolve current_exe: {e}");
-            SETTINGS_OPEN.store(false, Ordering::Release);
             return;
         }
     };
@@ -106,7 +124,6 @@ pub fn open_settings_window(config: Arc<RwLock<Config>>, check_updates: bool) {
         Ok(child) => child,
         Err(e) => {
             warn!("settings: failed to spawn subprocess: {e}");
-            SETTINGS_OPEN.store(false, Ordering::Release);
             return;
         }
     };
@@ -137,12 +154,11 @@ pub fn open_settings_window(config: Arc<RwLock<Config>>, check_updates: bool) {
             if let Ok(mut input) = SETTINGS_INPUT.lock() {
                 *input = None;
             }
-            SETTINGS_OPEN.store(false, Ordering::Release);
+            drop(slot);
         });
 
     if let Err(e) = spawn_result {
         warn!("settings: failed to spawn watcher thread: {e}");
-        SETTINGS_OPEN.store(false, Ordering::Release);
     }
 }
 

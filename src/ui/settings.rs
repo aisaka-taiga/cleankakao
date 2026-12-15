@@ -38,10 +38,9 @@ use super::theme::{self, Mode, Tokens};
 use crate::config::Config;
 use crate::ico;
 use crate::process_watcher;
-use crate::updater::{ReleaseInfo, UpdateChecker};
+use crate::updater::{REPO_URL, ReleaseInfo, UpdateChecker};
 use crate::win32::{is_window_visible, window_text};
 
-const REPO_URL: &str = "https://github.com/ghostface2232/cleankakao";
 const WINDOW_TITLE: &str = " ";
 // Height of the custom title bar that replaces the disabled OS chrome
 // (`decorations: false`). Accounted for in the fixed window height below.
@@ -60,7 +59,7 @@ const CONTENT_BOTTOM_PAD: f32 = 10.0;
 // may require picking a fresh value by eye.
 const WINDOW_SIZE: Size = Size {
     width: 400.0,
-    height: 640.0,
+    height: 688.0,
 };
 
 const PILL_WIDTH: f32 = 42.0;
@@ -108,6 +107,7 @@ pub enum Message {
     ToggleAdBlock(bool),
     ToggleAutoStart(bool),
     ToggleCheckUpdate(bool),
+    ToggleAutoInstallUpdates(bool),
     OpenRepo,
     Close,
     Minimize,
@@ -120,16 +120,14 @@ pub enum Message {
 impl State {
     fn new(handle: Arc<RwLock<Config>>) -> Self {
         let config = handle.read().map(|cfg| cfg.clone()).unwrap_or_default();
-        let ad_block_on = config.ad_block_banner || config.ad_block_popup;
-        let auto_start = config.auto_start;
-        let check_update = config.check_update;
+        let toggle_animation = ToggleAnimation::new(&config);
         Self {
             config_handle: handle,
             config,
             mode: detect_system_mode(),
             kakaotalk_running: process_watcher::find_kakaotalk_process().is_some(),
             last_check: now_hhmm(),
-            toggle_animation: ToggleAnimation::new(ad_block_on, auto_start, check_update),
+            toggle_animation,
             window_id: None,
             update_busy: false,
             available_update: None,
@@ -202,6 +200,19 @@ impl State {
             Message::ToggleCheckUpdate(v) => {
                 self.config.check_update = v;
                 self.toggle_animation.check_update.set_target(v);
+                if !v {
+                    self.config.auto_install_updates = false;
+                    self.toggle_animation.auto_install_updates.set_target(false);
+                }
+                self.persist();
+            }
+            Message::ToggleAutoInstallUpdates(v) => {
+                self.config.auto_install_updates = v;
+                self.toggle_animation.auto_install_updates.set_target(v);
+                if v {
+                    self.config.check_update = true;
+                    self.toggle_animation.check_update.set_target(true);
+                }
                 self.persist();
             }
             Message::OpenRepo => open_url(REPO_URL),
@@ -325,6 +336,14 @@ impl State {
                     self.config.check_update,
                     self.toggle_animation.check_update.progress,
                     Message::ToggleCheckUpdate,
+                ),
+                toggle_row(
+                    tokens,
+                    theme::ICON_ARROW_SYNC,
+                    "새 버전 자동 설치",
+                    self.config.check_update && self.config.auto_install_updates,
+                    self.toggle_animation.auto_install_updates.progress,
+                    Message::ToggleAutoInstallUpdates,
                 ),
             ]
             .spacing(10)
@@ -552,15 +571,19 @@ struct ToggleAnimation {
     ad_block: AnimatedToggle,
     auto_start: AnimatedToggle,
     check_update: AnimatedToggle,
+    auto_install_updates: AnimatedToggle,
     last_frame: Option<Instant>,
 }
 
 impl ToggleAnimation {
-    fn new(ad_block: bool, auto_start: bool, check_update: bool) -> Self {
+    fn new(config: &Config) -> Self {
         Self {
-            ad_block: AnimatedToggle::new(ad_block),
-            auto_start: AnimatedToggle::new(auto_start),
-            check_update: AnimatedToggle::new(check_update),
+            ad_block: AnimatedToggle::new(config.ad_block_banner || config.ad_block_popup),
+            auto_start: AnimatedToggle::new(config.auto_start),
+            check_update: AnimatedToggle::new(config.check_update),
+            auto_install_updates: AnimatedToggle::new(
+                config.check_update && config.auto_install_updates,
+            ),
             last_frame: None,
         }
     }
@@ -576,6 +599,7 @@ impl ToggleAnimation {
         self.ad_block.update(dt);
         self.auto_start.update(dt);
         self.check_update.update(dt);
+        self.auto_install_updates.update(dt);
     }
 }
 

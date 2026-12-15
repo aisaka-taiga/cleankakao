@@ -1,4 +1,4 @@
-// Portable update handoff. Only the helper replaces files after both app processes exit.
+// Portable update handoff. Only the helper replaces files after the app processes exit.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -16,9 +16,33 @@ use windows::core::HSTRING;
 use crate::updater::{ReleaseInfo, UpdateChecker};
 
 pub const HELPER_FLAG: &str = "--apply-update";
+pub const AUTO_ROLLBACK_FLAG: &str = "--auto-update-rollback";
 const FILES: &[&str] = &["helper.exe", "payload.exe", "previous.exe", "ready"];
 
+pub struct StagedUpdate {
+    target: PathBuf,
+    directory: tempfile::TempDir,
+    sha256: String,
+}
+
 pub async fn prepare(release: ReleaseInfo) -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    let host_pid = numeric_argument(&args, "--host-pid")?;
+    let host_thread = numeric_argument(&args, "--host-thread")?;
+    stage(&release)
+        .await?
+        .start(host_pid, host_thread, Some(std::process::id()))
+        .await
+}
+
+fn numeric_argument(args: &[String], flag: &str) -> Result<u32, String> {
+    argument(args, flag)
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| format!("invalid {flag}"))
+}
+
+pub async fn stage(release: &ReleaseInfo) -> Result<StagedUpdate, String> {
     let target = std::env::current_exe().map_err(|e| e.to_string())?;
     // Staging beside the target tests write access and keeps replacement on one volume.
     let staging = tempfile::Builder::new()
@@ -26,35 +50,48 @@ pub async fn prepare(release: ReleaseInfo) -> Result<(), String> {
         .tempdir_in(target.parent().ok_or("missing executable directory")?)
         .map_err(|e| e.to_string())?;
     UpdateChecker::current()
-        .download(&release, &staging.path().join("payload.exe"))
+        .download(release, &staging.path().join("payload.exe"))
         .await?;
     std::fs::copy(&target, staging.path().join("helper.exe")).map_err(|e| e.to_string())?;
-    let args: Vec<String> = std::env::args().collect();
-    let host_pid = argument(&args, "--host-pid").unwrap_or("0");
-    let host_thread = argument(&args, "--host-thread").unwrap_or("0");
-    let mut child = Command::new(staging.path().join("helper.exe"))
-        .arg(HELPER_FLAG)
-        .arg(&target)
-        .arg(host_pid)
-        .arg(host_thread)
-        .arg(std::process::id().to_string())
-        .arg(&release.sha256)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    for _ in 0..100 {
-        if staging.path().join("ready").exists() {
-            // The helper and the restarted app now own the known staging files.
-            let _ = staging.keep();
-            return Ok(());
+    Ok(StagedUpdate {
+        target,
+        directory: staging,
+        sha256: release.sha256.clone(),
+    })
+}
+
+impl StagedUpdate {
+    pub async fn start(
+        self,
+        host_pid: u32,
+        host_thread: u32,
+        settings_pid: Option<u32>,
+    ) -> Result<(), String> {
+        let mut child = Command::new(self.directory.path().join("helper.exe"))
+            .arg(HELPER_FLAG)
+            .arg(&self.target)
+            .arg(host_pid.to_string())
+            .arg(host_thread.to_string())
+            .arg(settings_pid.unwrap_or_default().to_string())
+            .arg(&self.sha256)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let ready = self.directory.path().join("ready");
+        for _ in 0..100 {
+            if ready.exists() {
+                // The helper and the restarted app now own the known staging files.
+                let _ = self.directory.keep();
+                return Ok(());
+            }
+            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                return Err("update helper could not start".into());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-            return Err("update helper could not start".into());
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = child.kill();
+        let _ = child.wait();
+        Err("update helper timed out".into())
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    Err("update helper timed out".into())
 }
 
 pub fn argument<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -162,23 +199,37 @@ fn apply() -> Result<(), String> {
     if format!("{:x}", Sha256::digest(&bytes)) != args[6] || !bytes.starts_with(b"MZ") {
         return Err("invalid update executable or digest".into());
     }
-    let settings = Process::open(settings_pid).map_err(|e| e.to_string())?;
+    let settings = (settings_pid != 0)
+        .then(|| Process::open(settings_pid))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let host = Process::open_host(host_pid)?;
-    request_host_shutdown(host.as_ref(), || {
-        // SAFETY: The ID was supplied by our tray's settings launch. WM_QUIT requests
-        // normal message-loop shutdown; it does not terminate an arbitrary process.
-        unsafe { PostThreadMessageW(host_thread, WM_QUIT, WPARAM(0), LPARAM(0)) }
-            .map_err(|e| e.to_string())
-    })?;
+    if settings.is_some() {
+        request_host_shutdown(host.as_ref(), || {
+            // SAFETY: The ID was supplied by our tray's settings launch. WM_QUIT requests
+            // normal message-loop shutdown; it does not terminate an arbitrary process.
+            unsafe { PostThreadMessageW(host_thread, WM_QUIT, WPARAM(0), LPARAM(0)) }
+                .map_err(|e| e.to_string())
+        })?;
+    } else if host.is_none() {
+        return Err("automatic update requires a running tray".into());
+    }
     std::fs::write(dir.join("ready"), b"ready").map_err(|e| e.to_string())?;
-    settings.wait()?;
+    if let Some(settings) = &settings {
+        settings.wait()?;
+    }
     if let Some(host) = host {
         host.wait()?;
     }
     replace_and_restart(&target, &payload, dir, |path, updated| {
         let mut command = Command::new(path);
         if updated {
-            command.arg("--updated").arg("--cleanup-update").arg(dir);
+            if settings.is_some() {
+                command.arg("--updated");
+            }
+            command.arg("--cleanup-update").arg(dir);
+        } else if settings.is_none() {
+            command.arg(AUTO_ROLLBACK_FLAG);
         }
         command.spawn().map(|_| ())
     })

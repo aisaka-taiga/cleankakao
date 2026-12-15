@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 use semver::Version;
@@ -13,14 +13,15 @@ use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::core::HSTRING;
 
 use crate::config::Config;
+use crate::{ui, update_install};
 
-pub const DEFAULT_REPO_OWNER: &str = "ghostface2232";
-pub const DEFAULT_REPO_NAME: &str = "cleankakao";
+pub const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 pub const DEFAULT_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60 * 24);
 
 const USER_AGENT: &str = concat!("CleanKakao/", env!("CARGO_PKG_VERSION"));
-const RELEASES_URL: &str = "https://github.com/ghostface2232/cleankakao/releases";
+const RELEASES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 const TOAST_APP_ID: &str = "CleanKakao";
+const PREFERENCES_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
@@ -35,9 +36,7 @@ pub struct ReleaseInfo {
 
 #[derive(Clone)]
 pub struct UpdateChecker {
-    pub repo_owner: &'static str,
-    pub repo_name: &'static str,
-    pub current_version: Version,
+    current_version: Version,
     client: reqwest::Client,
 }
 
@@ -70,17 +69,7 @@ impl UpdateChecker {
             Version::new(0, 0, 0)
         });
 
-        Self::new(DEFAULT_REPO_OWNER, DEFAULT_REPO_NAME, current_version)
-    }
-
-    pub fn new(
-        repo_owner: &'static str,
-        repo_name: &'static str,
-        current_version: Version,
-    ) -> Self {
         Self {
-            repo_owner,
-            repo_name,
             current_version,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(300))
@@ -91,10 +80,10 @@ impl UpdateChecker {
     }
 
     pub async fn check_latest_version(&self) -> Result<Option<ReleaseInfo>, String> {
-        let url = format!(
-            "https://api.github.com/repos/{}/{}/releases/latest",
-            self.repo_owner, self.repo_name
-        );
+        let repo = REPO_URL
+            .strip_prefix("https://github.com/")
+            .ok_or("package repository is not a GitHub URL")?;
+        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
 
         let response = match self
             .client
@@ -112,6 +101,9 @@ impl UpdateChecker {
             }
         };
 
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !response.status().is_success() {
             warn!("update check returned HTTP {}", response.status());
             return Err(format!("GitHub HTTP {}", response.status()));
@@ -152,6 +144,7 @@ impl UpdateChecker {
         interval: Duration,
         config: Arc<RwLock<Config>>,
         app_running: Arc<AtomicBool>,
+        recovered_from_auto_update: bool,
     ) -> thread::JoinHandle<()> {
         thread::Builder::new()
             .name("update-checker".into())
@@ -167,41 +160,96 @@ impl UpdateChecker {
                     }
                 };
 
-                while app_running.load(Ordering::Acquire) {
-                    let check_enabled = config
-                        .read()
-                        .map(|config| config.check_update)
-                        .unwrap_or_else(|e| {
-                            warn!("failed to read update config: {e}");
-                            false
-                        });
-
-                    if check_enabled {
-                        if let Ok(Some(info)) = runtime.block_on(self.check_latest_version()) {
-                            info!(
-                                "update available: {}, published_at={}",
-                                info.version, info.published_at
-                            );
-                            self.notify_update(&info);
-                        }
-                    } else {
-                        debug!("automatic update check skipped by config");
-                    }
-
-                    wait_for_next_check(interval, &app_running);
-                }
+                runtime.block_on(self.run_update_checks(
+                    interval,
+                    &config,
+                    &app_running,
+                    recovered_from_auto_update,
+                ));
             })
             .expect("failed to spawn update-checker thread")
     }
+
+    async fn run_update_checks(
+        &self,
+        interval: Duration,
+        config: &RwLock<Config>,
+        app_running: &AtomicBool,
+        recovered_from_auto_update: bool,
+    ) {
+        let mut last_check = recovered_from_auto_update.then(Instant::now);
+        let mut was_auto_install = recovered_from_auto_update;
+        let mut pending = None;
+        while app_running.load(Ordering::Acquire) {
+            let (check_enabled, auto_install) = config
+                .read()
+                .map(|config| (config.check_update, config.auto_install_updates))
+                .unwrap_or_default();
+            if !check_enabled {
+                last_check = None;
+                pending = None;
+            } else if last_check.is_none_or(|last| last.elapsed() >= interval)
+                || (auto_install && !was_auto_install)
+            {
+                last_check = Some(Instant::now());
+                match self.check_latest_version().await {
+                    Ok(release) => pending = release,
+                    Err(error) => debug!("periodic update check failed: {error}"),
+                }
+                if let Some(release) = &pending {
+                    info!(
+                        "update available: {}, published_at={}",
+                        release.version, release.published_at
+                    );
+                }
+            }
+            was_auto_install = auto_install;
+
+            if !auto_install {
+                if let Some(release) = pending.take() {
+                    self.notify_update(&release);
+                }
+            } else if !ui::settings_open()
+                && let Some(release) = pending.take()
+            {
+                match install_automatically(&release, config, app_running).await {
+                    Ok(true) => return,
+                    Ok(false) => pending = Some(release),
+                    Err(error) => {
+                        warn!("automatic update failed: {error}");
+                        self.notify_update(&release);
+                    }
+                }
+            }
+
+            tokio::time::sleep(PREFERENCES_POLL_INTERVAL).await;
+        }
+    }
 }
 
-fn wait_for_next_check(interval: Duration, app_running: &AtomicBool) {
-    let mut remaining = interval;
-    while app_running.load(Ordering::Acquire) && !remaining.is_zero() {
-        let step = remaining.min(Duration::from_secs(60));
-        thread::sleep(step);
-        remaining = remaining.saturating_sub(step);
+async fn install_automatically(
+    release: &ReleaseInfo,
+    config: &RwLock<Config>,
+    app_running: &AtomicBool,
+) -> Result<bool, String> {
+    let allowed = || {
+        app_running.load(Ordering::Acquire)
+            && config
+                .read()
+                .is_ok_and(|config| config.check_update && config.auto_install_updates)
+    };
+    if !allowed() {
+        return Ok(false);
     }
+    let staged = update_install::stage(release).await?;
+    let Some(slot) = ui::reserve_settings_slot().filter(|_| allowed()) else {
+        return Ok(false);
+    };
+    staged.start(std::process::id(), 0, None).await?;
+    // Hold the settings slot until the tray exits so no new child opens the old EXE.
+    std::mem::forget(slot);
+    app_running.store(false, Ordering::Release);
+    Ok(true)
 }
 
 fn show_windows_toast(title: &str, body: &str, launch_url: &str) -> windows::core::Result<()> {
@@ -458,13 +506,18 @@ mod tests {
 
     #[test]
     fn rejects_missing_wrong_architecture_or_unverifiable_assets() {
-        for mode in 0..5 {
+        for mode in 0..6 {
             let mut value = release("v2.0.0");
             match mode {
                 0 => value.assets.clear(),
                 1 => value.assets[0].name = "other-architecture.exe".into(),
                 2 => value.assets[0].digest = None,
                 3 => value.assets[0].browser_download_url = "https://example.test/app.exe".into(),
+                4 => {
+                    value.assets[0].browser_download_url =
+                        "https://github.com/ghostface2232/cleankakao/releases/download/v2.0.0/app.exe"
+                            .into();
+                }
                 _ => value.assets[0].size = 0,
             }
             assert!(parse_release_info(value, &Version::new(1, 0, 0)).is_err());

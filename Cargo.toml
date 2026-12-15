@@ -4,7 +4,7 @@ version = "0.1.6"
 edition = "2024"
 description = "KakaoTalk PC ad-blocking system tray app for Windows"
 license = "MIT"
-repository = "https://github.com/ghostface2232/cleankakao"
+repository = "https://github.com/aisaka-taiga/cleankakao"
 
 [dependencies]
 windows = { version = "0.62", features = [
