@@ -1,14 +1,21 @@
-use log::debug;
+use std::cell::Cell;
+
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_OWNER, GetCursorPos, GetWindow, IDC_SIZENS,
-    IsWindow, IsZoomed, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassW,
-    SC_SIZE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowPos, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_SYSCOMMAND,
-    WMSZ_BOTTOM, WMSZ_TOP, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_OWNER, GetCursorPos, GetSystemMetrics,
+    GetWindow, GetWindowRect, IDC_SIZENS, IDC_SIZEWE, IsWindow, IsZoomed, LWA_ALPHA, LoadCursorW,
+    MA_NOACTIVATE, MINMAXINFO, RegisterClassW, SM_CXMAXTRACK, SM_CXMINTRACK, SM_CYMAXTRACK,
+    SM_CYMINTRACK, SM_SWAPBUTTON, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowPos, WM_CANCELMODE, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -19,6 +26,8 @@ use crate::win32::PhysicalCoordinates;
 pub enum ResizeEdge {
     Top,
     Bottom,
+    Left,
+    Right,
 }
 
 impl ResizeEdge {
@@ -26,6 +35,50 @@ impl ResizeEdge {
         match self {
             Self::Top => (w!("CleanKakao.Qt6.TopResize"), Some(top_grip_proc)),
             Self::Bottom => (w!("CleanKakao.Qt6.BottomResize"), Some(bottom_grip_proc)),
+            Self::Left => (w!("CleanKakao.Qt6.LeftResize"), Some(left_grip_proc)),
+            Self::Right => (w!("CleanKakao.Qt6.RightResize"), Some(right_grip_proc)),
+        }
+    }
+
+    fn cursor(self) -> PCWSTR {
+        match self {
+            Self::Top | Self::Bottom => IDC_SIZENS,
+            Self::Left | Self::Right => IDC_SIZEWE,
+        }
+    }
+
+    fn resized_bounds(self, bounds: RECT, dx: i32, dy: i32, limits: MINMAXINFO) -> RECT {
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        let fit_width = |requested: i32| {
+            requested.clamp(
+                limits.ptMinTrackSize.x.min(width),
+                limits.ptMaxTrackSize.x.max(width),
+            )
+        };
+        let fit_height = |requested: i32| {
+            requested.clamp(
+                limits.ptMinTrackSize.y.min(height),
+                limits.ptMaxTrackSize.y.max(height),
+            )
+        };
+        match self {
+            Self::Top => RECT {
+                top: bounds.bottom - fit_height(height - dy),
+                ..bounds
+            },
+            Self::Bottom => RECT {
+                bottom: bounds.top + fit_height(height + dy),
+                ..bounds
+            },
+            Self::Left => RECT {
+                left: bounds.right - fit_width(width - dx),
+                ..bounds
+            },
+            Self::Right => RECT {
+                right: bounds.left + fit_width(width + dx),
+                ..bounds
+            },
         }
     }
 }
@@ -41,18 +94,41 @@ impl ResizeTarget {
         let inset = frame.corner_diameter / 2;
         let inside = ((2 * frame.dpi + 48) / 96) as i32;
         let outside = ((4 * frame.dpi + 48) / 96) as i32;
-        let (top, bottom) = match edge {
-            ResizeEdge::Top => (frame.bounds.top - outside, frame.bounds.top + inside),
-            ResizeEdge::Bottom => (frame.bounds.bottom - inside, frame.bounds.bottom + outside),
+        let RECT {
+            left,
+            top,
+            right,
+            bottom,
+        } = frame.bounds;
+        let hit_area = match edge {
+            ResizeEdge::Top => RECT {
+                left: left + inset,
+                top: top - outside,
+                right: right - inset,
+                bottom: top + inside,
+            },
+            ResizeEdge::Bottom => RECT {
+                left: left + inset,
+                top: bottom - inside,
+                right: right - inset,
+                bottom: bottom + outside,
+            },
+            ResizeEdge::Left => RECT {
+                left: left - outside,
+                top: top + inset,
+                right: left + inside,
+                bottom: bottom - inset,
+            },
+            ResizeEdge::Right => RECT {
+                left: right - inside,
+                top: top + inset,
+                right: right + outside,
+                bottom: bottom - inset,
+            },
         };
         Self {
             owner: frame.owner,
-            hit_area: RECT {
-                left: frame.bounds.left + inset,
-                top,
-                right: frame.bounds.right - inset,
-                bottom,
-            },
+            hit_area,
         }
     }
 }
@@ -69,7 +145,7 @@ impl ResizeGrip {
         let (module, cursor, background) = unsafe {
             (
                 GetModuleHandleW(PCWSTR::null())?,
-                LoadCursorW(None, IDC_SIZENS)?,
+                LoadCursorW(None, edge.cursor())?,
                 GetSysColorBrush(COLOR_WINDOW),
             )
         };
@@ -186,7 +262,7 @@ impl Drop for ResizeGrip {
 }
 
 unsafe extern "system" fn top_grip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    grip_proc(hwnd, msg, wp, lp, WMSZ_TOP)
+    grip_proc(hwnd, msg, wp, lp, ResizeEdge::Top)
 }
 
 unsafe extern "system" fn bottom_grip_proc(
@@ -195,38 +271,168 @@ unsafe extern "system" fn bottom_grip_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
-    grip_proc(hwnd, msg, wp, lp, WMSZ_BOTTOM)
+    grip_proc(hwnd, msg, wp, lp, ResizeEdge::Bottom)
 }
 
-fn grip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, edge: u32) -> LRESULT {
+unsafe extern "system" fn left_grip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    grip_proc(hwnd, msg, wp, lp, ResizeEdge::Left)
+}
+
+unsafe extern "system" fn right_grip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    grip_proc(hwnd, msg, wp, lp, ResizeEdge::Right)
+}
+
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    grip: HWND,
+    owner: HWND,
+    edge: ResizeEdge,
+    start: POINT,
+    bounds: RECT,
+    limits: MINMAXINFO,
+    mouse_button: u16,
+}
+
+thread_local! {
+    static DRAG: Cell<Option<ResizeDrag>> = const { Cell::new(None) };
+}
+
+fn begin_drag(grip: HWND, edge: ResizeEdge) -> Option<ResizeDrag> {
+    let _coordinates = PhysicalCoordinates::enter()?;
+    let mut start = POINT::default();
+    let mut bounds = RECT::default();
+    // SAFETY: The grip is owned by the verified Qt main window. All output pointers are live.
+    unsafe {
+        let owner = GetWindow(grip, GW_OWNER).ok()?;
+        if IsZoomed(owner).as_bool() {
+            return None;
+        }
+        GetCursorPos(&mut start).ok()?;
+        GetWindowRect(owner, &mut bounds).ok()?;
+        let dpi = GetDpiForWindow(owner);
+        if dpi == 0 {
+            return None;
+        }
+        let mut limits = MINMAXINFO {
+            ptMinTrackSize: POINT {
+                x: GetSystemMetricsForDpi(SM_CXMINTRACK, dpi),
+                y: GetSystemMetricsForDpi(SM_CYMINTRACK, dpi),
+            },
+            ptMaxTrackSize: POINT {
+                x: GetSystemMetricsForDpi(SM_CXMAXTRACK, dpi),
+                y: GetSystemMetricsForDpi(SM_CYMAXTRACK, dpi),
+            },
+            ..Default::default()
+        };
+        SendMessageTimeoutW(
+            owner,
+            WM_GETMINMAXINFO,
+            WPARAM(0),
+            LPARAM((&mut limits as *mut MINMAXINFO) as isize),
+            SMTO_ABORTIFHUNG,
+            150,
+            None,
+        );
+        let mouse_button = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
+            VK_LBUTTON
+        } else {
+            VK_RBUTTON
+        };
+        let _ = SetForegroundWindow(owner);
+        Some(ResizeDrag {
+            grip,
+            owner,
+            edge,
+            start,
+            bounds,
+            limits,
+            mouse_button: mouse_button.0,
+        })
+    }
+}
+
+pub fn drag_active() -> bool {
+    DRAG.get().is_some()
+}
+
+pub fn drag_target() -> Option<(HWND, RECT)> {
+    let drag = DRAG.get()?;
+    let _coordinates = PhysicalCoordinates::enter()?;
+    let mut cursor = POINT::default();
+    // SAFETY: These queries read input state and write a live stack POINT.
+    unsafe {
+        if GetAsyncKeyState(i32::from(VK_ESCAPE.0)) < 0 {
+            DRAG.set(None);
+            return Some((drag.owner, drag.bounds));
+        }
+        if GetAsyncKeyState(i32::from(drag.mouse_button)) >= 0 {
+            DRAG.set(None);
+            return None;
+        }
+        GetCursorPos(&mut cursor).ok()?;
+    }
+    Some((
+        drag.owner,
+        drag.edge.resized_bounds(
+            drag.bounds,
+            cursor.x - drag.start.x,
+            cursor.y - drag.start.y,
+            drag.limits,
+        ),
+    ))
+}
+
+fn grip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, edge: ResizeEdge) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
-            // SAFETY: The popup's owner was assigned at creation. The cursor slot is writable.
-            unsafe {
-                if let Ok(owner) = GetWindow(hwnd, GW_OWNER)
-                    && !IsZoomed(owner).as_bool()
-                {
-                    let mut cursor = POINT::default();
-                    if GetCursorPos(&mut cursor).is_ok() {
-                        let position =
-                            u32::from(cursor.x as u16) | (u32::from(cursor.y as u16) << 16);
-                        let _ = SetForegroundWindow(owner);
-                        // Start the native modal resize loop after the popup returns from this click.
-                        if let Err(error) = PostMessageW(
-                            Some(owner),
-                            WM_SYSCOMMAND,
-                            WPARAM((SC_SIZE | edge) as usize),
-                            LPARAM(position as isize),
-                        ) {
-                            debug!("could not start KakaoTalk resize: {error}");
-                        }
-                    }
-                }
-            }
+            DRAG.set(begin_drag(hwnd, edge));
             LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_CANCELMODE | WM_NCDESTROY => {
+            if DRAG.get().is_some_and(|drag| drag.grip == hwnd) {
+                DRAG.set(None);
+            }
+            // SAFETY: Pass window teardown and cancellation to the default procedure.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         // SAFETY: Forward the original parameters of messages handled by the default procedure.
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dragging_an_edge_keeps_the_opposite_edge_fixed() {
+        let frame = RECT {
+            left: 100,
+            top: 100,
+            right: 600,
+            bottom: 750,
+        };
+        let limits = MINMAXINFO {
+            ptMinTrackSize: POINT { x: 416, y: 516 },
+            ptMaxTrackSize: POINT { x: 2000, y: 2000 },
+            ..Default::default()
+        };
+        assert_eq!(
+            ResizeEdge::Top.resized_bounds(frame, 0, 200, limits),
+            RECT { top: 234, ..frame }
+        );
+        assert_eq!(
+            ResizeEdge::Bottom.resized_bounds(frame, 0, 32, limits),
+            RECT {
+                bottom: 782,
+                ..frame
+            }
+        );
+        assert_eq!(
+            ResizeEdge::Left.resized_bounds(frame, 120, 0, limits),
+            RECT { left: 184, ..frame }
+        );
+        assert_eq!(ResizeEdge::Right.resized_bounds(frame, 0, 0, limits), frame);
     }
 }

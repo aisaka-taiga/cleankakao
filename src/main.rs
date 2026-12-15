@@ -51,6 +51,7 @@ const RUN_REGISTRY_VALUE: PCWSTR = w!("CleanKakao");
 const REAPPLY_INTERVAL: Duration = Duration::from_millis(1000);
 const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_millis(250);
 const MESSAGE_LOOP_WAIT_MS: u32 = 100;
+const RESIZE_LOOP_WAIT_MS: u32 = 8;
 pub const SETTINGS_SUBPROCESS_FLAG: &str = "--settings";
 
 fn main() {
@@ -110,9 +111,7 @@ fn main() {
         let adblocker = Arc::clone(&adblocker);
         let blocking_enabled = Arc::clone(&blocking_enabled);
         watcher.on_kakaotalk_start(move || {
-            if blocking_enabled.load(Ordering::Acquire) {
-                apply_adblocker(&adblocker);
-            }
+            apply_adblocker(&adblocker, &blocking_enabled);
         });
     }
 
@@ -207,7 +206,7 @@ fn start_periodic_reapply_worker(
             while app_running.load(Ordering::Acquire) {
                 if kakaotalk_running.load(Ordering::Acquire) {
                     if blocking_enabled.load(Ordering::Acquire) {
-                        apply_adblocker(&adblocker);
+                        apply_adblocker(&adblocker, &blocking_enabled);
                     } else {
                         restore_adblocker(&adblocker);
                     }
@@ -253,7 +252,13 @@ fn run_message_loop(
     app_running: Arc<AtomicBool>,
 ) {
     let mut should_quit = false;
-    let mut resize_grips = [ResizeEdge::Top, ResizeEdge::Bottom].map(|edge| {
+    let mut resize_grips = [
+        ResizeEdge::Top,
+        ResizeEdge::Bottom,
+        ResizeEdge::Left,
+        ResizeEdge::Right,
+    ]
+    .map(|edge| {
         ResizeGrip::new(edge)
             .map_err(|error| {
                 warn!("could not initialize the KakaoTalk {edge:?} resize grip: {error}")
@@ -274,16 +279,27 @@ fn run_message_loop(
             &app_running,
             &mut should_quit,
         );
+        if should_quit {
+            break;
+        }
         drain_config_updates(config_updates, tray, &config, &adblocker, &blocking_enabled);
 
         let frame = if !blocking_enabled.load(Ordering::Acquire) || should_quit {
             Ok(None)
         } else {
-            adblocker
-                .try_lock()
-                .map(|blocker| blocker.qt_visible_frame())
+            adblocker.try_lock().map(|mut blocker| {
+                if let Some((owner, bounds)) = resize_grip::drag_target() {
+                    blocker.resize_qt_frame(owner, bounds);
+                }
+                blocker.qt_visible_frame()
+            })
         };
-        if let Ok(frame) = frame {
+        if let Ok(frame) = frame
+            && (frame.is_some()
+                || !resize_grip::drag_active()
+                || !blocking_enabled.load(Ordering::Acquire)
+                || should_quit)
+        {
             if let Some(outline) = &mut outline {
                 outline.sync(frame);
             }
@@ -293,8 +309,12 @@ fn run_message_loop(
         }
 
         // SAFETY: We wait for any queued GUI message, with no object handles.
-        let wait =
-            unsafe { MsgWaitForMultipleObjects(None, false, MESSAGE_LOOP_WAIT_MS, QS_ALLINPUT) };
+        let wait_ms = if resize_grip::drag_active() {
+            RESIZE_LOOP_WAIT_MS
+        } else {
+            MESSAGE_LOOP_WAIT_MS
+        };
+        let wait = unsafe { MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT) };
         if wait == WAIT_FAILED {
             warn!("MsgWaitForMultipleObjects failed");
             break;
@@ -319,6 +339,7 @@ fn run_message_loop(
         }
     }
 
+    blocking_enabled.store(false, Ordering::Release);
     app_running.store(false, Ordering::Release);
     drop(outline);
     drop(resize_grips);
@@ -360,12 +381,12 @@ fn drain_config_updates(
             }
 
             if is_configured_active {
-                apply_adblocker(adblocker);
+                apply_adblocker(adblocker, blocking_enabled);
             } else {
                 restore_adblocker(adblocker);
             }
         } else if is_configured_active && blocking_enabled.load(Ordering::Acquire) {
-            apply_adblocker(adblocker);
+            apply_adblocker(adblocker, blocking_enabled);
         }
     }
 }
@@ -390,7 +411,7 @@ fn drain_tray_events(
                 }
 
                 if active {
-                    apply_adblocker(adblocker);
+                    apply_adblocker(adblocker, blocking_enabled);
                 } else {
                     restore_adblocker(adblocker);
                 }
@@ -399,7 +420,6 @@ fn drain_tray_events(
             TrayEvent::CheckForUpdates => ui::open_settings_window(Arc::clone(config), true),
             TrayEvent::Quit => {
                 app_running.store(false, Ordering::Release);
-                restore_adblocker(adblocker);
                 *should_quit = true;
                 // SAFETY: Posts WM_QUIT to the current thread's message loop.
                 unsafe { PostQuitMessage(0) };
@@ -426,8 +446,11 @@ fn persist_blocking_config(config: &Arc<RwLock<Config>>, active: bool) {
     }
 }
 
-fn apply_adblocker(adblocker: &Arc<Mutex<AdBlocker>>) {
-    if let Ok(mut adblocker) = adblocker.lock() {
+fn apply_adblocker(adblocker: &Arc<Mutex<AdBlocker>>, blocking_enabled: &AtomicBool) {
+    // Recheck after acquiring the lock so a queued reapply cannot undo shutdown's restore.
+    if let Ok(mut adblocker) = adblocker.lock()
+        && blocking_enabled.load(Ordering::Acquire)
+    {
         adblocker.apply_all();
     }
 }

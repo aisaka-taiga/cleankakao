@@ -30,14 +30,15 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumThreadWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
-    GetClientRect, GetParent, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsZoomed, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_DLGFRAME,
-    WS_EX_NOACTIVATE, WS_POPUP, WS_THICKFRAME,
+    GetClientRect, GetMenu, GetParent, GetWindow, GetWindowLongW, GetWindowPlacement,
+    GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsZoomed, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPlacement, SetWindowPos,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WS_DLGFRAME, WS_EX_NOACTIVATE,
+    WS_MAXIMIZE, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -100,6 +101,7 @@ struct QtWindowCrop {
     corner_diameter: i32,
     last_banner_seen: Instant,
     caption: Option<QtCaptionAdjustment>,
+    maximized_layout: Option<QtMaximizedLayout>,
     restore_dwm_frame: bool,
     restore_dwm_corner: Option<DWM_WINDOW_CORNER_PREFERENCE>,
 }
@@ -108,6 +110,14 @@ struct QtWindowCrop {
 struct QtCaptionAdjustment {
     top_shift: i32,
     dpi: u32,
+}
+
+#[derive(Clone, Copy)]
+struct QtMaximizedLayout {
+    native_window: RECT,
+    window: RECT,
+    target_client: RECT,
+    expanded: bool,
 }
 
 impl QtWindowCrop {
@@ -124,6 +134,8 @@ impl QtWindowCrop {
 struct QtBannerGeometry {
     hwnd: HWND,
     crop: RECT,
+    client_screen: RECT,
+    height: i32,
     full_window: RECT,
     dpi: u32,
     aligned: bool,
@@ -298,6 +310,69 @@ impl AdBlocker {
         self.restore_matching(|_| true);
     }
 
+    pub fn resize_qt_frame(&mut self, hwnd: HWND, desired: RECT) {
+        let Some(mut crop) = self.qt_crop.filter(|crop| crop.hwnd == hwnd) else {
+            return;
+        };
+        let Some(_coordinates) = PhysicalCoordinates::enter() else {
+            return;
+        };
+        let Some(current) = window_rect(hwnd).filter(|rect| *rect != desired) else {
+            return;
+        };
+        if window_pid(hwnd) != crop.pid
+            || kakaotalk_process_image(crop.pid) != Some(KakaoTalkClient::Qt6)
+            || !self.config.read().is_ok_and(|config| config.ad_block_banner)
+            || !is_window_visible(hwnd)
+            || is_iconic(hwnd)
+            // SAFETY: IsZoomed only reads the verified main window's state.
+            || unsafe { IsZoomed(hwnd).as_bool() }
+        {
+            return;
+        }
+
+        // Before shrinking, clip to the intersection of the old and new client areas.
+        // Growing can keep the old clip until the actual new banner position is known.
+        let before = crop.bounds;
+        let safe = qt_resize_preview(before, current, desired);
+        if safe.left >= safe.right || safe.top >= safe.bottom {
+            return;
+        }
+        if safe != before {
+            if !set_qt_window_region(hwnd, safe, crop.corner_diameter, false) {
+                return;
+            }
+            crop.bounds = safe;
+            self.qt_crop = Some(crop);
+        }
+
+        // SAFETY: The target is a verified Qt main HWND. Defer drawing until its clip
+        // is synchronized, and leave activation and owner/Z order unchanged.
+        let resized = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                desired.left,
+                desired.top,
+                desired.right - desired.left,
+                desired.bottom - desired.top,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOREDRAW,
+            )
+        };
+        if resized.is_err()
+            && safe != before
+            && set_qt_window_region(hwnd, before, crop.corner_diameter, false)
+        {
+            crop.bounds = before;
+            self.qt_crop = Some(crop);
+        }
+        self.apply_qt_banner(hwnd, crop.pid);
+        // SAFETY: Invalidate the resized main window and its children after clipping.
+        unsafe {
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+    }
+
     fn apply_qt_banner(&mut self, main: HWND, pid: u32) {
         let recent = self.qt_crop.filter(|crop| {
             crop.hwnd == main
@@ -342,6 +417,7 @@ impl AdBlocker {
         // window we were already cropping, and leave unrelated regions alone.
         let reset_to_full_frame = self.qt_crop.is_some() && bounds == banner.full_window;
         if kind != RGN_ERROR && !owns_region && !reset_to_full_frame {
+            debug!("skipping unknown Qt region {kind:?}/{bounds:?}");
             return;
         }
 
@@ -356,6 +432,7 @@ impl AdBlocker {
             corner_diameter: 0,
             last_banner_seen: Instant::now(),
             caption: None,
+            maximized_layout: None,
             restore_dwm_frame: false,
             restore_dwm_corner: None,
         });
@@ -371,11 +448,10 @@ impl AdBlocker {
         let corner_to_disable = current_corner.filter(|pref| *pref != DWMWCP_DONOTROUND);
         // SAFETY: IsZoomed reads the state of the verified Qt main window.
         let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
-        let adjust_caption = if maximized {
-            crop.caption.is_some()
-        } else {
-            get_style(hwnd) as u32 & WS_DLGFRAME.0 != 0
-        };
+        if !maximized {
+            crop.maximized_layout = None;
+        }
+        let adjust_caption = !maximized && get_style(hwnd) as u32 & WS_DLGFRAME.0 != 0;
         let corner_diameter = if maximized {
             0
         } else {
@@ -386,7 +462,8 @@ impl AdBlocker {
             };
             ((logical_diameter * banner.dpi + 48) / 96) as i32
         };
-        if !dwm_frame_enabled
+        if !maximized
+            && !dwm_frame_enabled
             && corner_to_disable.is_none()
             && !adjust_caption
             && owns_region
@@ -407,12 +484,12 @@ impl AdBlocker {
             self.qt_crop = Some(crop);
         }
 
-        // While WS_DLGFRAME is present, the Windows theme engine restores the
-        // full region on every resize. Keep it for native maximized placement.
+        // The theme engine can reset the region while WS_DLGFRAME is present.
+        // Preserve the normal-window adjustment across maximize/restore so a
+        // frame-style or placement refresh cannot replace the maximized clip.
         if adjust_caption {
-            let restore = if maximized { crop.caption } else { None };
-            if let Some(top_shift) = adjust_qt_caption(hwnd, restore, banner.dpi) {
-                crop.caption = (!maximized).then_some(QtCaptionAdjustment {
+            if let Some(top_shift) = adjust_qt_caption(hwnd, None, banner.dpi) {
+                crop.caption = Some(QtCaptionAdjustment {
                     top_shift,
                     dpi: banner.dpi,
                 });
@@ -436,11 +513,34 @@ impl AdBlocker {
             self.qt_crop = Some(crop);
         }
 
-        if set_qt_window_region(hwnd, banner.crop, corner_diameter) {
+        if maximized
+            && let Some((layout, bounds)) =
+                fit_qt_maximized_client(hwnd, &banner, crop.maximized_layout)
+        {
+            crop.maximized_layout = layout;
+            self.qt_crop = Some(crop);
+            banner.crop = bounds;
+            if window_region(hwnd) == (SIMPLEREGION, bounds)
+                && bounds == crop.bounds
+                && crop.corner_diameter == corner_diameter
+            {
+                return;
+            }
+        }
+
+        if set_qt_window_region(hwnd, banner.crop, corner_diameter, true) {
+            debug!(
+                "applied Qt window region {:?} (maximized={maximized})",
+                banner.crop
+            );
             crop.bounds = banner.crop;
             crop.corner_diameter = corner_diameter;
             self.qt_crop = Some(crop);
         } else {
+            debug!(
+                "could not set Qt window region {:?} (maximized={maximized})",
+                banner.crop
+            );
             self.restore_qt_crop();
         }
     }
@@ -451,6 +551,11 @@ impl AdBlocker {
             && kakaotalk_process_image(crop.pid) == Some(KakaoTalkClient::Qt6)
         {
             let owns_region = window_region(crop.hwnd) == crop.region();
+            if let Some(layout) = crop.maximized_layout.filter(|layout| layout.expanded)
+                && !restore_qt_maximized_bounds(crop.hwnd, layout)
+            {
+                return;
+            }
             if let Some(caption) = crop.caption
                 && adjust_qt_caption(crop.hwnd, Some(caption), caption.dpi).is_none()
             {
@@ -782,9 +887,17 @@ fn find_qt_banner(
     }
 
     let _physical_coordinates = PhysicalCoordinates::enter()?;
-    // SAFETY: GetDpiForWindow reads the DPI of the verified Qt main HWND.
-    let dpi = unsafe { GetDpiForWindow(main) };
+    // SAFETY: Both queries read state from the verified Qt main HWND.
+    let (dpi, maximized) = unsafe { (GetDpiForWindow(main), IsZoomed(main).as_bool()) };
     window_rect(main).and_then(|main_rect| {
+        let client_screen = qt_client_screen_rect(main)?;
+        // A maximized outer frame can extend behind the taskbar and beyond the
+        // monitor. The banner is anchored to Qt's client area in that state.
+        let banner_frame = if maximized {
+            &client_screen
+        } else {
+            &main_rect
+        };
         let candidates = enum_top_level_windows(Some(window_thread_id(main)));
         let mut matches = candidates.into_iter().filter_map(|hwnd| {
             if hwnd == main || window_pid(hwnd) != pid {
@@ -809,7 +922,7 @@ fn find_qt_banner(
                 return None;
             }
             let ad_rect = window_rect(hwnd)?;
-            let aligned = is_qt_banner_rect(&main_rect, &ad_rect, dpi);
+            let aligned = is_qt_banner_rect(banner_frame, &ad_rect, dpi);
             let recent = recent_banner == Some(hwnd)
                 && hidden_by_us
                 && is_qt_banner_height(ad_rect.bottom - ad_rect.top, dpi);
@@ -833,21 +946,13 @@ fn find_qt_banner(
             right: main_rect.right - main_rect.left,
             bottom: main_rect.bottom - main_rect.top,
         };
-        let mut client = RECT::default();
-        let mut origin = POINT::default();
-        // SAFETY: `main` was just measured and both output buffers are live.
-        unsafe {
-            GetClientRect(main, &mut client).ok()?;
-            if !ClientToScreen(main, &mut origin).as_bool() {
-                return None;
-            }
-        }
         // With DWM frame rendering disabled, the native left and right frame
         // become visible. Use the actual Qt client edges at this monitor's DPI.
-        let left = (origin.x - main_rect.left).clamp(0, full_window.right);
-        let right = (origin.x + client.right - main_rect.left).clamp(0, full_window.right);
-        let top = (origin.y - main_rect.top).max(0);
-        let bottom = qt_banner_cutoff(origin.y + client.bottom, &ad_rect, aligned) - main_rect.top;
+        let client = relative_rect(client_screen, main_rect);
+        let left = client.left.clamp(0, full_window.right);
+        let right = client.right.clamp(0, full_window.right);
+        let top = client.top.max(0);
+        let bottom = qt_banner_cutoff(client_screen.bottom, &ad_rect, aligned) - main_rect.top;
         (left < right && top < bottom).then_some(QtBannerGeometry {
             hwnd,
             crop: RECT {
@@ -856,11 +961,156 @@ fn find_qt_banner(
                 right,
                 bottom,
             },
+            client_screen,
+            height: ad_rect.bottom - ad_rect.top,
             full_window,
             dpi,
             aligned,
         })
     })
+}
+
+fn qt_client_screen_rect(hwnd: HWND) -> Option<RECT> {
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: Both pointers are writable stack values for the verified Qt HWND.
+    unsafe {
+        GetClientRect(hwnd, &mut client).ok()?;
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return None;
+        }
+    }
+    Some(RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + client.right,
+        bottom: origin.y + client.bottom,
+    })
+}
+
+fn fit_qt_maximized_client(
+    hwnd: HWND,
+    banner: &QtBannerGeometry,
+    previous: Option<QtMaximizedLayout>,
+) -> Option<(Option<QtMaximizedLayout>, RECT)> {
+    let _coordinates = PhysicalCoordinates::enter()?;
+    let work = monitor_work_area(hwnd)?;
+    let window = window_rect(hwnd)?;
+    let target = RECT {
+        bottom: work.bottom + banner.height,
+        ..work
+    };
+    let previous = previous.filter(|layout| layout.window == window);
+    if banner.client_screen == target {
+        return Some((previous, relative_rect(work, window)));
+    }
+    if previous.is_some_and(|layout| !layout.expanded && layout.target_client == target) {
+        return Some((previous, banner.crop));
+    }
+
+    let native_window = previous.map_or(window, |layout| layout.native_window);
+    let expanded = expand_qt_maximized_client(hwnd, target, native_window, banner.dpi);
+    let actual = window_rect(hwnd)?;
+    let layout = QtMaximizedLayout {
+        native_window,
+        window: actual,
+        target_client: target,
+        expanded,
+    };
+    Some((
+        Some(layout),
+        if expanded {
+            relative_rect(work, actual)
+        } else {
+            banner.crop
+        },
+    ))
+}
+
+fn relative_rect(screen: RECT, window: RECT) -> RECT {
+    RECT {
+        left: screen.left - window.left,
+        top: screen.top - window.top,
+        right: screen.right - window.left,
+        bottom: screen.bottom - window.top,
+    }
+}
+
+fn expand_qt_maximized_client(hwnd: HWND, target: RECT, native_window: RECT, dpi: u32) -> bool {
+    let style = get_style(hwnd) as u32;
+    if style & WS_MAXIMIZE.0 == 0 {
+        return false;
+    }
+    let normal_style = style & !WS_MAXIMIZE.0;
+    let mut bounds = target;
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: The HWND belongs to the verified Qt main window. The frame and
+    // placement APIs use live stack values under the caller's physical DPI context.
+    unsafe {
+        let ex_style = WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+        if AdjustWindowRectExForDpi(
+            &mut bounds,
+            WINDOW_STYLE(normal_style),
+            !GetMenu(hwnd).is_invalid(),
+            ex_style,
+            dpi,
+        )
+        .is_err()
+            || GetWindowPlacement(hwnd, &mut placement).is_err()
+            || SetWindowLongW(hwnd, GWL_STYLE, normal_style as i32) == 0
+        {
+            return false;
+        }
+
+        // Windows clamps a maximized client to the work area when recalculating
+        // its frame. Lay out the extra banner height without that clamp, then
+        // restore the zoom flag and the original normal-window placement.
+        let positioned = place_qt_maximized_window(hwnd, bounds);
+        let zoom_style = get_style(hwnd) as u32 | WS_MAXIMIZE.0;
+        let zoomed = SetWindowLongW(hwnd, GWL_STYLE, zoom_style as i32) != 0;
+        let placed = SetWindowPlacement(hwnd, &placement).is_ok();
+        if positioned && zoomed && placed && qt_client_screen_rect(hwnd) == Some(target) {
+            return true;
+        }
+
+        let _ = place_qt_maximized_window(hwnd, native_window);
+        let _ = SetWindowPlacement(hwnd, &placement);
+        false
+    }
+}
+
+fn restore_qt_maximized_bounds(hwnd: HWND, layout: QtMaximizedLayout) -> bool {
+    let Some(_coordinates) = PhysicalCoordinates::enter() else {
+        return false;
+    };
+    // SAFETY: IsZoomed only reads the state of the verified Qt main window.
+    if !unsafe { IsZoomed(hwnd).as_bool() }
+        || is_iconic(hwnd)
+        || window_rect(hwnd) != Some(layout.window)
+    {
+        return true;
+    }
+    place_qt_maximized_window(hwnd, layout.native_window)
+}
+
+fn place_qt_maximized_window(hwnd: HWND, bounds: RECT) -> bool {
+    // SAFETY: The target is the verified Qt main window. Move it in physical
+    // coordinates without changing focus or its place in the window stack.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        )
+    }
+    .is_ok()
 }
 
 fn qt_banner_cutoff(client_bottom: i32, banner: &RECT, aligned: bool) -> i32 {
@@ -1074,7 +1324,13 @@ fn set_dwm_corner_preference(hwnd: HWND, preference: DWM_WINDOW_CORNER_PREFERENC
     .is_ok()
 }
 
-fn set_qt_window_region(hwnd: HWND, bounds: RECT, corner_diameter: i32) -> bool {
+fn qt_resize_preview(mut clip: RECT, current: RECT, desired: RECT) -> RECT {
+    clip.right += ((desired.right - desired.left) - (current.right - current.left)).min(0);
+    clip.bottom += ((desired.bottom - desired.top) - (current.bottom - current.top)).min(0);
+    clip
+}
+
+fn set_qt_window_region(hwnd: HWND, bounds: RECT, corner_diameter: i32, redraw: bool) -> bool {
     let Some(_physical_coordinates) = PhysicalCoordinates::enter() else {
         return false;
     };
@@ -1097,7 +1353,7 @@ fn set_qt_window_region(hwnd: HWND, bounds: RECT, corner_diameter: i32) -> bool 
         if region.is_invalid() {
             return false;
         }
-        if SetWindowRgn(hwnd, Some(region), true) != 0 {
+        if SetWindowRgn(hwnd, Some(region), redraw) != 0 {
             return true;
         }
         let _ = DeleteObject(region.into());
@@ -1485,6 +1741,25 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn qt_banner_matches_maximized_client_above_taskbar() {
+        let outer = rect(-8, -8, 2568, 1448);
+        let client = rect(0, 0, 2560, 1392);
+        let banner = rect(0, 1292, 2560, 1392);
+        assert!(!is_qt_banner_rect(&outer, &banner, 96));
+        assert!(is_qt_banner_rect(&client, &banner, 96));
+        assert_eq!(qt_banner_cutoff(client.bottom, &banner, true), 1292);
+    }
+
+    #[test]
+    fn expanded_maximized_clip_ends_at_the_work_area() {
+        let work = rect(-3840, 0, 0, 2088);
+        let outer = rect(-3851, -11, 11, 2249);
+        let ad = rect(-3840, 2088, 0, 2238);
+        assert_eq!(qt_banner_cutoff(2238, &ad, true), work.bottom);
+        assert_eq!(relative_rect(work, outer), rect(11, 11, 3851, 2099));
+    }
+
     /// Exercises the blocker against the real Qt6 banner and restores the
     /// original visibility before asserting. Run with KakaoTalk open.
     #[test]
@@ -1520,7 +1795,7 @@ mod tests {
         let reapplied = window_region(main);
         let frame_reset = applied_geometry
             .as_ref()
-            .is_some_and(|geometry| set_qt_window_region(main, geometry.full_window, 0));
+            .is_some_and(|geometry| set_qt_window_region(main, geometry.full_window, 0, true));
         blocker.apply_for_pid(pid);
         let after_frame_reset = window_region(main);
         config.write().unwrap().ad_block_banner = false;
@@ -1598,6 +1873,20 @@ mod tests {
         assert_eq!(qt_banner_cutoff(600, &banner, true), 500);
         assert_eq!(qt_banner_cutoff(575, &banner, false), 475);
         assert_eq!(qt_banner_cutoff(625, &banner, false), 525);
+    }
+
+    #[test]
+    fn qt_resize_preview_keeps_the_intersection_of_old_and_requested_bounds() {
+        let frame = rect(100, 100, 516, 716);
+        let clip = rect(8, 8, 408, 508);
+        assert_eq!(
+            qt_resize_preview(clip, frame, rect(100, 100, 600, 750)),
+            clip
+        );
+        assert_eq!(
+            qt_resize_preview(clip, frame, rect(116, 132, 516, 716)),
+            rect(8, 8, 392, 476)
+        );
     }
 
     #[test]
