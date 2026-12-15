@@ -62,8 +62,6 @@ const DIRECT_BANNER_HEIGHT_TOLERANCE_PX: i32 = 2;
 const DIRECT_BANNER_MIN_WIDTH_RATIO: f32 = 0.70;
 const DIRECT_BANNER_BOTTOM_TOLERANCE_PX: i32 = 12;
 const QT_BANNER_LAYOUT_GRACE: Duration = Duration::from_millis(300);
-const QT_RESIZE_SETTLE: Duration = Duration::from_millis(140);
-const QT_RESIZE_BOTTOM_MARGIN: u32 = 24;
 
 const POPUP_MIN_DIM: i32 = 80;
 const POPUP_MAX_DIM: i32 = 900;
@@ -97,11 +95,10 @@ enum RestoreKind {
 struct QtWindowCrop {
     hwnd: HWND,
     pid: u32,
+    banner_hwnd: HWND,
     bounds: RECT,
     corner_diameter: i32,
     last_banner_seen: Instant,
-    window_height: i32,
-    last_resize: Option<Instant>,
     caption: Option<QtCaptionAdjustment>,
     restore_dwm_frame: bool,
     restore_dwm_corner: Option<DWM_WINDOW_CORNER_PREFERENCE>,
@@ -129,6 +126,7 @@ struct QtBannerGeometry {
     crop: RECT,
     full_window: RECT,
     dpi: u32,
+    aligned: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -164,7 +162,6 @@ pub struct AdBlocker {
     main_hwnd: Option<HWND>,
     original: HashMap<isize, WindowState>,
     qt_crop: Option<QtWindowCrop>,
-    qt_vertical_resize: Option<HWND>,
 }
 
 // SAFETY: HWND values are opaque Win32 handles that may be passed between
@@ -180,7 +177,6 @@ impl AdBlocker {
             main_hwnd: None,
             original: HashMap::new(),
             qt_crop: None,
-            qt_vertical_resize: None,
         }
     }
 
@@ -232,12 +228,6 @@ impl AdBlocker {
             dpi,
             can_resize: get_style(owner) as u32 & WS_THICKFRAME.0 != 0,
         })
-    }
-
-    pub fn set_qt_vertical_resize(&mut self, hwnd: HWND, resizing: bool) {
-        if self.main_hwnd() == Some(hwnd) {
-            self.qt_vertical_resize = resizing.then_some(hwnd);
-        }
     }
 
     pub fn apply_all(&mut self) {
@@ -309,17 +299,18 @@ impl AdBlocker {
     }
 
     fn apply_qt_banner(&mut self, main: HWND, pid: u32) {
-        let banner = find_qt_banner(main, pid, |hwnd| {
+        let recent = self.qt_crop.filter(|crop| {
+            crop.hwnd == main
+                && crop.pid == pid
+                && crop.last_banner_seen.elapsed() < QT_BANNER_LAYOUT_GRACE
+        });
+        let banner = find_qt_banner(main, pid, recent.map(|crop| crop.banner_hwnd), |hwnd| {
             self.original
                 .get(&(hwnd.0 as isize))
                 .is_some_and(|state| state.pid == pid && state.kind == RestoreKind::QtBanner)
         });
         let Some(banner) = banner else {
-            if self.qt_crop.is_some_and(|crop| {
-                crop.hwnd == main
-                    && crop.pid == pid
-                    && crop.last_banner_seen.elapsed() < QT_BANNER_LAYOUT_GRACE
-            }) {
+            if recent.is_some() {
                 return;
             }
             self.restore_qt_crop();
@@ -360,22 +351,20 @@ impl AdBlocker {
         let mut crop = self.qt_crop.unwrap_or(QtWindowCrop {
             hwnd,
             pid,
+            banner_hwnd: banner.hwnd,
             bounds: banner.crop,
             corner_diameter: 0,
             last_banner_seen: Instant::now(),
-            window_height: banner.full_window.bottom,
-            last_resize: None,
             caption: None,
             restore_dwm_frame: false,
             restore_dwm_corner: None,
         });
-        let now = Instant::now();
-        crop.last_banner_seen = now;
-        if crop.window_height != banner.full_window.bottom {
-            crop.last_resize = Some(now);
+        if banner.aligned {
+            crop.banner_hwnd = banner.hwnd;
+            crop.last_banner_seen = Instant::now();
         }
-        crop.window_height = banner.full_window.bottom;
         if let Some(previous) = self.qt_crop.as_mut() {
+            previous.banner_hwnd = crop.banner_hwnd;
             previous.last_banner_seen = crop.last_banner_seen;
         }
         let current_corner = dwm_corner_preference(hwnd);
@@ -401,7 +390,7 @@ impl AdBlocker {
             && corner_to_disable.is_none()
             && !adjust_caption
             && owns_region
-            && bounds == self.qt_crop_bounds(&crop, &banner, now)
+            && bounds == banner.crop
             && crop.corner_diameter == corner_diameter
         {
             self.qt_crop = Some(crop);
@@ -428,9 +417,9 @@ impl AdBlocker {
                     dpi: banner.dpi,
                 });
                 self.qt_crop = Some(crop);
-                if let Some(updated) =
-                    find_qt_banner(hwnd, pid, |candidate| candidate == banner.hwnd)
-                {
+                if let Some(updated) = find_qt_banner(hwnd, pid, Some(banner.hwnd), |candidate| {
+                    candidate == banner.hwnd
+                }) {
                     banner = updated;
                 } else {
                     banner.crop.top = (banner.crop.top + top_shift).max(0);
@@ -447,10 +436,8 @@ impl AdBlocker {
             self.qt_crop = Some(crop);
         }
 
-        crop.window_height = banner.full_window.bottom;
-        let desired = self.qt_crop_bounds(&crop, &banner, now);
-        if set_qt_window_region(hwnd, desired, corner_diameter) {
-            crop.bounds = desired;
+        if set_qt_window_region(hwnd, banner.crop, corner_diameter) {
+            crop.bounds = banner.crop;
             crop.corner_diameter = corner_diameter;
             self.qt_crop = Some(crop);
         } else {
@@ -458,23 +445,7 @@ impl AdBlocker {
         }
     }
 
-    fn qt_crop_bounds(&self, crop: &QtWindowCrop, banner: &QtBannerGeometry, now: Instant) -> RECT {
-        let mut bounds = banner.crop;
-        if self.qt_vertical_resize == Some(crop.hwnd)
-            || crop
-                .last_resize
-                .is_some_and(|at| now.duration_since(at) < QT_RESIZE_SETTLE)
-        {
-            // A shrink can reach the compositor before the next location event.
-            // Keep a short margin until Qt and the native region have caught up.
-            let margin = ((QT_RESIZE_BOTTOM_MARGIN * banner.dpi + 48) / 96) as i32;
-            bounds.bottom = (bounds.bottom - margin).max(bounds.top + 1);
-        }
-        bounds
-    }
-
     fn restore_qt_crop(&mut self) {
-        self.qt_vertical_resize = None;
         let Some(crop) = self.qt_crop else { return };
         if window_pid(crop.hwnd) == crop.pid
             && kakaotalk_process_image(crop.pid) == Some(KakaoTalkClient::Qt6)
@@ -802,6 +773,7 @@ pub fn find_kakaotalk_window() -> Option<HWND> {
 fn find_qt_banner(
     main: HWND,
     pid: u32,
+    recent_banner: Option<HWND>,
     was_hidden_by_us: impl Fn(HWND) -> bool,
 ) -> Option<QtBannerGeometry> {
     let qt_class = class_name(main);
@@ -815,10 +787,11 @@ fn find_qt_banner(
     window_rect(main).and_then(|main_rect| {
         let candidates = enum_top_level_windows(Some(window_thread_id(main)));
         let mut matches = candidates.into_iter().filter_map(|hwnd| {
-            if hwnd == main
-                || window_pid(hwnd) != pid
-                || !(is_window_visible(hwnd) || was_hidden_by_us(hwnd))
-            {
+            if hwnd == main || window_pid(hwnd) != pid {
+                return None;
+            }
+            let hidden_by_us = was_hidden_by_us(hwnd);
+            if !is_window_visible(hwnd) && !hidden_by_us {
                 return None;
             }
             // SAFETY: GetWindow and GetWindowLongW read attributes of a live HWND.
@@ -836,16 +809,20 @@ fn find_qt_banner(
                 return None;
             }
             let ad_rect = window_rect(hwnd)?;
-            if !is_qt_banner_rect(&main_rect, &ad_rect, dpi)
+            let aligned = is_qt_banner_rect(&main_rect, &ad_rect, dpi);
+            let recent = recent_banner == Some(hwnd)
+                && hidden_by_us
+                && is_qt_banner_height(ad_rect.bottom - ad_rect.top, dpi);
+            if !(aligned || recent)
                 || !enum_descendants(hwnd).into_iter().any(|child| {
                     window_pid(child) == pid && class_name(child) == "Chrome_WidgetWin_0"
                 })
             {
                 return None;
             }
-            Some((hwnd, ad_rect))
+            Some((hwnd, ad_rect, aligned))
         });
-        let (hwnd, ad_rect) = matches.next()?;
+        let (hwnd, ad_rect, aligned) = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
@@ -869,18 +846,37 @@ fn find_qt_banner(
         // become visible. Use the actual Qt client edges at this monitor's DPI.
         let left = (origin.x - main_rect.left).clamp(0, full_window.right);
         let right = (origin.x + client.right - main_rect.left).clamp(0, full_window.right);
-        (left < right).then_some(QtBannerGeometry {
+        let top = (origin.y - main_rect.top).max(0);
+        let bottom = qt_banner_cutoff(origin.y + client.bottom, &ad_rect, aligned) - main_rect.top;
+        (left < right && top < bottom).then_some(QtBannerGeometry {
             hwnd,
             crop: RECT {
                 left,
-                top: (origin.y - main_rect.top).max(0),
+                top,
                 right,
-                bottom: ad_rect.top - main_rect.top,
+                bottom,
             },
             full_window,
             dpi,
+            aligned,
         })
     })
+}
+
+fn qt_banner_cutoff(client_bottom: i32, banner: &RECT, aligned: bool) -> i32 {
+    // Qt may place the WebView one frame after the native client resized.
+    // Reserve the banner's actual height, with no extra drag-time margin.
+    let projected_top = client_bottom - (banner.bottom - banner.top);
+    if aligned {
+        projected_top.min(banner.top)
+    } else {
+        projected_top
+    }
+}
+
+fn is_qt_banner_height(height: i32, dpi: u32) -> bool {
+    dpi != 0
+        && (97..=103).contains(&((i64::from(height) * 96 + i64::from(dpi / 2)) / i64::from(dpi)))
 }
 
 fn is_qt_banner_rect(main: &RECT, banner: &RECT, dpi: u32) -> bool {
@@ -898,11 +894,10 @@ fn is_qt_banner_rect(main: &RECT, banner: &RECT, dpi: u32) -> bool {
         return false;
     }
     let width = to_logical(banner.right - banner.left);
-    let height = to_logical(banner.bottom - banner.top);
     let nearly_full_width = to_logical(left) <= 16 && to_logical(right) <= 16;
     let centered_fixed_width =
         (397..=403).contains(&width) && to_logical((left - right).abs()) <= 4;
-    (97..=103).contains(&height)
+    is_qt_banner_height(banner.bottom - banner.top, dpi)
         && width >= 300
         && to_logical(bottom) <= 16
         && (nearly_full_width || centered_fixed_width)
@@ -1499,7 +1494,7 @@ mod tests {
         assert!(kakaotalk_process_image(pid) == Some(KakaoTalkClient::Qt6));
         let main = find_kakaotalk_main_hwnd(pid).expect("KakaoTalk main window missing");
         assert!(is_window_visible(main), "open the KakaoTalk main window");
-        let geometry = find_qt_banner(main, pid, |_| true).expect("no Qt6 banner found");
+        let geometry = find_qt_banner(main, pid, None, |_| true).expect("no Qt6 banner found");
         let banner = geometry.hwnd;
         let was_visible = is_window_visible(banner);
         let original_style = get_style(main) as u32;
@@ -1518,7 +1513,7 @@ mod tests {
         let hidden_with_main_visible = !is_window_visible(banner) && is_window_visible(main);
         let applied = window_region(main);
         let applied_style = get_style(main) as u32;
-        let applied_geometry = find_qt_banner(main, pid, |hwnd| hwnd == banner);
+        let applied_geometry = find_qt_banner(main, pid, None, |hwnd| hwnd == banner);
         let applied_dwm_frame = dwm_frame_enabled(main);
         let applied_dwm_corner = dwm_corner_preference(main);
         blocker.apply_for_pid(pid);
@@ -1595,6 +1590,14 @@ mod tests {
             restored_dwm_corner, original_dwm_corner,
             "the original DWM corner preference should return"
         );
+    }
+
+    #[test]
+    fn qt_resize_cutoff_tracks_the_client_with_no_extra_margin() {
+        let banner = rect(0, 500, 400, 600);
+        assert_eq!(qt_banner_cutoff(600, &banner, true), 500);
+        assert_eq!(qt_banner_cutoff(575, &banner, false), 475);
+        assert_eq!(qt_banner_cutoff(625, &banner, false), 525);
     }
 
     #[test]

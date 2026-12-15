@@ -10,11 +10,11 @@ use log::{debug, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, WAIT_FAILED, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, CURSORINFO, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE,
+    CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND,
-    EVENT_SYSTEM_MOVESIZESTART, GetCursorInfo, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, LoadCursorW,
-    MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE, PeekMessageW, PostThreadMessageW,
-    QS_ALLINPUT, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NULL,
+    EVENT_SYSTEM_MOVESIZESTART, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE,
+    PeekMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_NULL,
 };
 
 use crate::adblocker::AdBlocker;
@@ -27,7 +27,6 @@ const RESTORE_BURST_INTERVAL: Duration = Duration::from_millis(75);
 
 thread_local! {
     static EVENT_PENDING: Cell<bool> = const { Cell::new(false) };
-    static QT_VERTICAL_RESIZE: Cell<Option<(HWND, bool)>> = const { Cell::new(None) };
 }
 
 pub fn start_reapply_worker(
@@ -107,9 +106,6 @@ fn sync_adblocker_state(
     kakaotalk_pid: &Mutex<Option<u32>>,
 ) {
     if let Ok(mut adblocker) = adblocker.lock() {
-        if let Some((hwnd, resizing)) = QT_VERTICAL_RESIZE.with(|event| event.take()) {
-            adblocker.set_qt_vertical_resize(hwnd, resizing);
-        }
         if blocking_enabled.load(Ordering::Acquire) {
             let pid = *kakaotalk_pid.lock().unwrap();
             if let Some(pid) = pid {
@@ -234,39 +230,17 @@ unsafe extern "system" fn win_event_proc(
     if idobject != OBJID_WINDOW.0 || idchild != CHILDID_SELF as i32 {
         return;
     }
-    if matches!(event, EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND)
-        && is_qt6_window_class(&class_name(hwnd))
-    {
-        let resizing = event == EVENT_SYSTEM_MOVESIZESTART && vertical_resize_cursor();
-        QT_VERTICAL_RESIZE.with(|pending| pending.set(Some((hwnd, resizing))));
-        set_event_pending();
-        return;
-    }
     if should_reapply_for_event(event, hwnd) {
         set_event_pending();
     }
 }
 
-fn vertical_resize_cursor() -> bool {
-    let mut cursor = CURSORINFO {
-        cbSize: size_of::<CURSORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: The cursor query writes to an initialized CURSORINFO structure.
-    if unsafe { GetCursorInfo(&mut cursor) }.is_err() {
-        return false;
-    }
-    [IDC_SIZENS, IDC_SIZENWSE, IDC_SIZENESW]
-        .into_iter()
-        .any(|kind| {
-            // SAFETY: With no module handle, these identifiers load shared system cursors.
-            unsafe { LoadCursorW(None, kind) }.is_ok_and(|handle| handle == cursor.hCursor)
-        })
-}
-
 fn should_reapply_for_event(event: u32, hwnd: HWND) -> bool {
     if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZEEND) {
         return true;
+    }
+    if matches!(event, EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND) {
+        return is_qt6_window_class(&class_name(hwnd));
     }
 
     if !matches!(
