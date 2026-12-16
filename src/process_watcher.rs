@@ -9,12 +9,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_TIMEOUT};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW, WaitForSingleObject,
+};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
-use windows::core::{PCWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 
 const MAIN_HWND_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAIN_HWND_RETRY_INTERVAL: Duration = Duration::from_millis(500);
@@ -94,8 +98,22 @@ impl ProcessWatcher {
         thread::Builder::new()
             .name("process-watcher".into())
             .spawn(move || {
+                let mut qt_process = None::<WatchedQtProcess>;
                 while app_running.load(Ordering::Acquire) {
-                    let pid_now = find_kakaotalk_process();
+                    let pid_now = qt_process
+                        .as_ref()
+                        .filter(|process| {
+                            process.is_running() && find_kakaotalk_main_hwnd(process.pid).is_some()
+                        })
+                        .map(|process| process.pid)
+                        .or_else(|| {
+                            let found = find_kakaotalk_client();
+                            qt_process = match found {
+                                Some((pid, KakaoTalkClient::Qt6)) => WatchedQtProcess::open(pid),
+                                _ => None,
+                            };
+                            found.map(|(pid, _)| pid)
+                        });
                     let cached_pid = *kakaotalk_pid.lock().unwrap();
 
                     if pid_now != cached_pid {
@@ -127,6 +145,42 @@ impl ProcessWatcher {
                 }
             })
             .expect("failed to spawn process-watcher thread")
+    }
+}
+
+// Only the preferred client can bypass discovery. A live legacy client must
+// still yield to Qt6 when it starts.
+struct WatchedQtProcess {
+    pid: u32,
+    handle: HANDLE,
+}
+
+impl WatchedQtProcess {
+    fn open(pid: u32) -> Option<Self> {
+        // SAFETY: OpenProcess returns an owned handle with only query and wait access.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }
+        .ok()?;
+        let process = Self { pid, handle };
+        // Check the image on the same handle in case the PID changed after discovery.
+        (process_image(handle) == Some(KakaoTalkClient::Qt6)).then_some(process)
+    }
+
+    fn is_running(&self) -> bool {
+        // SAFETY: The handle stays open for the zero-timeout liveness check.
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT }
+    }
+}
+
+impl Drop for WatchedQtProcess {
+    fn drop(&mut self) {
+        // SAFETY: This watcher owns the handle and closes it once.
+        let _ = unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -194,6 +248,10 @@ fn sleep_while_running(duration: Duration, app_running: &AtomicBool) -> bool {
 
 /// Locate the UI process, preferring Qt6 if both executable names are running.
 pub fn find_kakaotalk_process() -> Option<u32> {
+    find_kakaotalk_client().map(|(pid, _)| pid)
+}
+
+fn find_kakaotalk_client() -> Option<(u32, KakaoTalkClient)> {
     // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` is documented
     // to return a system-wide process snapshot HANDLE that the caller owns
     // and must release with CloseHandle. We close it unconditionally below
@@ -213,7 +271,7 @@ pub fn find_kakaotalk_process() -> Option<u32> {
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
 
-    let mut found: Option<u32> = None;
+    let mut found = None;
 
     // SAFETY: `snapshot` is a valid HANDLE returned by
     // CreateToolhelp32Snapshot above and is not closed until after this
@@ -228,11 +286,11 @@ pub fn find_kakaotalk_process() -> Option<u32> {
             match KakaoTalkClient::from_exe_name(&String::from_utf16_lossy(&entry.szExeFile[..len]))
             {
                 Some(KakaoTalkClient::Qt6) => {
-                    found = Some(entry.th32ProcessID);
+                    found = Some((entry.th32ProcessID, KakaoTalkClient::Qt6));
                     break;
                 }
                 Some(KakaoTalkClient::Legacy) if found.is_none() => {
-                    found = Some(entry.th32ProcessID)
+                    found = Some((entry.th32ProcessID, KakaoTalkClient::Legacy))
                 }
                 _ => {}
             }
@@ -251,6 +309,34 @@ pub fn find_kakaotalk_process() -> Option<u32> {
     let _ = unsafe { CloseHandle(snapshot) };
 
     found
+}
+
+pub fn kakaotalk_process_image(pid: u32) -> Option<KakaoTalkClient> {
+    // SAFETY: This read-only handle is opened for the image query and closed below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let client = process_image(handle);
+    // SAFETY: The handle was opened here and the image query has finished.
+    let _ = unsafe { CloseHandle(handle) };
+    client
+}
+
+fn process_image(handle: HANDLE) -> Option<KakaoTalkClient> {
+    let mut buf = [0u16; 1024];
+    let mut size = buf.len() as u32;
+    // SAFETY: The caller owns a live process handle and `size` bounds the output buffer.
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+    }
+    .ok()?;
+    let full = String::from_utf16_lossy(&buf[..size as usize]);
+    full.rsplit(['\\', '/'])
+        .next()
+        .and_then(KakaoTalkClient::from_exe_name)
 }
 
 /// Find the KakaoTalk main window by one of its localised titles and confirm
@@ -284,6 +370,28 @@ pub fn find_kakaotalk_main_hwnd(pid: u32) -> Option<HWND> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watched_process_handle_detects_exit() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", "set /p CLEANKAKAO_TEST_INPUT="])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // SAFETY: The test owns the child and releases the handle through WatchedQtProcess.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.unwrap();
+        let process = WatchedQtProcess { pid, handle };
+        assert!(process.is_running());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(!process.is_running());
+    }
 
     /// Ignored by default — only meaningful when KakaoTalk is actually
     /// running on the host. Run with:

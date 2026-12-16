@@ -20,10 +20,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adblocker::AdBlocker;
-use config::Config;
+use config::{Config, ConfigChanges};
 use log::{error, warn};
 use process_watcher::ProcessWatcher;
 use resize_grip::{ResizeEdge, ResizeGrip};
@@ -50,6 +50,7 @@ const RUN_REGISTRY_PATH: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersi
 const RUN_REGISTRY_VALUE: PCWSTR = w!("CleanKakao");
 const REAPPLY_INTERVAL: Duration = Duration::from_millis(1000);
 const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_millis(250);
+const CONFIG_RELOAD_BACKSTOP: Duration = Duration::from_secs(4);
 const MESSAGE_LOOP_WAIT_MS: u32 = 100;
 const RESIZE_LOOP_WAIT_MS: u32 = 8;
 pub const SETTINGS_SUBPROCESS_FLAG: &str = "--settings";
@@ -227,16 +228,32 @@ fn start_config_reload_worker(
         .name("config-reload".into())
         .spawn(move || {
             let mut last = initial_config;
+            let mut watch = ConfigChanges::watch(&config::config_dir());
+            // Recheck after starting the watch so edits during startup aren't lost.
+            let mut reload = true;
+            let mut last_read = Instant::now();
             while app_running.load(Ordering::Acquire) {
-                thread::sleep(CONFIG_RELOAD_INTERVAL);
-
-                let current = Config::load();
-                if current != last {
-                    last = current.clone();
-                    if updates.send(current).is_err() {
-                        break;
+                if reload {
+                    let current = Config::load();
+                    last_read = Instant::now();
+                    if current != last {
+                        last = current.clone();
+                        if updates.send(current).is_err() {
+                            break;
+                        }
                     }
                 }
+                reload = match watch
+                    .as_ref()
+                    .and_then(|watch| watch.wait(CONFIG_RELOAD_INTERVAL.as_millis() as u32))
+                {
+                    Some(changed) => changed || last_read.elapsed() >= CONFIG_RELOAD_BACKSTOP,
+                    None => {
+                        watch = None;
+                        thread::sleep(CONFIG_RELOAD_INTERVAL);
+                        true
+                    }
+                };
             }
         })
         .expect("failed to spawn config-reload thread")
@@ -252,6 +269,7 @@ fn run_message_loop(
     app_running: Arc<AtomicBool>,
 ) {
     let mut should_quit = false;
+    let mut was_dragging = false;
     let mut resize_grips = [
         ResizeEdge::Top,
         ResizeEdge::Bottom,
@@ -284,21 +302,27 @@ fn run_message_loop(
         }
         drain_config_updates(config_updates, tray, &config, &adblocker, &blocking_enabled);
 
-        let frame = if !blocking_enabled.load(Ordering::Acquire) || should_quit {
-            Ok(None)
-        } else {
-            adblocker.try_lock().map(|mut blocker| {
+        // Reapply paths flag the overlay for refresh. Only an active drag needs
+        // the full window queries on every mouse-loop tick.
+        let dragging = resize_grip::drag_active();
+        let blocking = blocking_enabled.load(Ordering::Acquire);
+        let frame = adblocker.try_lock().ok().and_then(|mut blocker| {
+            let dirty = blocker.take_qt_frame_dirty();
+            if !dirty && !dragging && !was_dragging {
+                return None;
+            }
+            was_dragging = dragging;
+            if blocking {
                 if let Some((owner, bounds)) = resize_grip::drag_target() {
                     blocker.resize_qt_frame(owner, bounds);
                 }
-                blocker.qt_visible_frame()
-            })
-        };
-        if let Ok(frame) = frame
-            && (frame.is_some()
-                || !resize_grip::drag_active()
-                || !blocking_enabled.load(Ordering::Acquire)
-                || should_quit)
+                Some(blocker.qt_visible_frame())
+            } else {
+                Some(None)
+            }
+        });
+        if let Some(frame) = frame
+            && (frame.is_some() || !resize_grip::drag_active() || !blocking)
         {
             if let Some(outline) = &mut outline {
                 outline.sync(frame);

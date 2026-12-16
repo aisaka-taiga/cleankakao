@@ -10,8 +10,9 @@ use log::{debug, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, WAIT_FAILED, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MOVESIZEEND,
+    CHILDID_SELF, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
     EVENT_SYSTEM_MOVESIZESTART, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_REMOVE,
     PeekMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_NULL,
@@ -20,7 +21,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::adblocker::AdBlocker;
 use crate::win32::{class_name, is_qt6_window_class, window_text};
 
-const EVENT_LOOP_WAIT: Duration = Duration::from_millis(50);
 const PID_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const RESTORE_BURST_DURATION: Duration = Duration::from_millis(650);
 const RESTORE_BURST_INTERVAL: Duration = Duration::from_millis(75);
@@ -52,16 +52,15 @@ pub fn start_reapply_worker(
                 let now = Instant::now();
                 if now.duration_since(last_pid_refresh) >= PID_REFRESH_INTERVAL {
                     last_pid_refresh = now;
-                    let has_pending_restore = adblocker
-                        .lock()
-                        .map(|adblocker| adblocker.has_pending_restore())
-                        .unwrap_or(false);
-                    let desired_pid =
-                        if blocking_enabled.load(Ordering::Acquire) || has_pending_restore {
-                            *kakaotalk_pid.lock().unwrap()
-                        } else {
-                            None
-                        };
+                    let desired_pid = if blocking_enabled.load(Ordering::Acquire)
+                        || adblocker
+                            .lock()
+                            .is_ok_and(|blocker| blocker.has_pending_restore())
+                    {
+                        *kakaotalk_pid.lock().unwrap()
+                    } else {
+                        None
+                    };
 
                     if hooks.as_ref().map(|h| h.pid) != desired_pid {
                         hooks = desired_pid.and_then(install_hooks);
@@ -78,7 +77,10 @@ pub fn start_reapply_worker(
                 let wait_for = if burst_until.is_some_and(|deadline| now < deadline) {
                     RESTORE_BURST_INTERVAL
                 } else {
-                    EVENT_LOOP_WAIT
+                    // Messages wake immediately. With no recovery burst, the next
+                    // PID refresh is the only reason to wake on a timeout.
+                    (last_pid_refresh + PID_REFRESH_INTERVAL)
+                        .saturating_duration_since(Instant::now())
                 };
 
                 pump_messages(wait_for);
@@ -119,8 +121,8 @@ fn sync_adblocker_state(
 
 fn pump_messages(wait_for: Duration) {
     // SAFETY: We wait for any queued GUI message, with no object handles.
-    let wait =
-        unsafe { MsgWaitForMultipleObjects(None, false, wait_for.as_millis() as u32, QS_ALLINPUT) };
+    let timeout_ms = (wait_for.as_millis() as u32).max(1);
+    let wait = unsafe { MsgWaitForMultipleObjects(None, false, timeout_ms, QS_ALLINPUT) };
     if wait == WAIT_FAILED {
         warn!("window event MsgWaitForMultipleObjects failed");
         return;
@@ -174,9 +176,9 @@ impl Drop for WinEventHooks {
 fn install_hooks(pid: u32) -> Option<WinEventHooks> {
     let ranges = [
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-        (EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND),
+        (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
         (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
-        (EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW),
+        (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
     ];
     let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
@@ -230,13 +232,17 @@ unsafe extern "system" fn win_event_proc(
     if idobject != OBJID_WINDOW.0 || idchild != CHILDID_SELF as i32 {
         return;
     }
-    if should_reapply_for_event(event, hwnd) {
+    // One pending reapply scans the current KakaoTalk windows for the whole batch.
+    if !EVENT_PENDING.get() && should_reapply_for_event(event, hwnd) {
         set_event_pending();
     }
 }
 
 fn should_reapply_for_event(event: u32, hwnd: HWND) -> bool {
-    if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZEEND) {
+    if matches!(
+        event,
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
+    ) {
         return true;
     }
     if matches!(event, EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND) {
@@ -245,7 +251,7 @@ fn should_reapply_for_event(event: u32, hwnd: HWND) -> bool {
 
     if !matches!(
         event,
-        EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_LOCATIONCHANGE
+        EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_LOCATIONCHANGE
     ) {
         return false;
     }

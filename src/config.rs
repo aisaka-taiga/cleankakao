@@ -2,7 +2,15 @@
 
 use log::{error, warn};
 use serde::{Deserialize, Serialize};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindCloseChangeNotification,
+    FindFirstChangeNotificationW, FindNextChangeNotification,
+};
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::core::PCWSTR;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,6 +46,45 @@ pub fn config_dir() -> PathBuf {
 
 fn config_path() -> PathBuf {
     config_dir().join("config.toml")
+}
+
+pub struct ConfigChanges(HANDLE);
+
+impl ConfigChanges {
+    pub fn watch(directory: &Path) -> Option<Self> {
+        let path: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: The directory path is a null-terminated UTF-16 buffer valid for the call.
+        unsafe {
+            FindFirstChangeNotificationW(
+                PCWSTR(path.as_ptr()),
+                false,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+            )
+        }
+        .ok()
+        .map(Self)
+    }
+
+    pub fn wait(&self, timeout_ms: u32) -> Option<bool> {
+        // SAFETY: The worker exclusively owns this notification handle while waiting.
+        match unsafe { WaitForSingleObject(self.0, timeout_ms) } {
+            WAIT_TIMEOUT => Some(false),
+            WAIT_OBJECT_0 => {
+                // Rearm before reloading so writes during the read are also noticed.
+                // SAFETY: This is the same live handle returned by the watch call.
+                unsafe { FindNextChangeNotification(self.0) }.ok()?;
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Drop for ConfigChanges {
+    fn drop(&mut self) {
+        // SAFETY: This guard closes its owned notification handle exactly once.
+        let _ = unsafe { FindCloseChangeNotification(self.0) };
+    }
 }
 
 impl Config {
@@ -101,6 +148,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_notification_detects_an_existing_config_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        Config::default().save_to_path(&path).unwrap();
+        let watch = ConfigChanges::watch(directory.path()).unwrap();
+        assert_eq!(watch.wait(0), Some(false));
+
+        let edited = Config {
+            auto_start: true,
+            ..Config::default()
+        };
+        edited.save_to_path(&path).unwrap();
+        assert_eq!(watch.wait(2_000), Some(true));
+        assert!(Config::load_from_path(&path).auto_start);
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]

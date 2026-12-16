@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use log::{debug, info};
 
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE,
     DWMWA_NCRENDERING_ENABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -27,9 +27,6 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
     REDRAW_WINDOW_FLAGS, RGN_ERROR, RedrawWindow, SIMPLEREGION, SetWindowRgn,
 };
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumThreadWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
@@ -40,11 +37,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WS_DLGFRAME, WS_EX_NOACTIVATE,
     WS_MAXIMIZE, WS_POPUP, WS_THICKFRAME,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::BOOL;
 
 use crate::config::Config;
 use crate::constants::KakaoTalkClient;
-use crate::process_watcher::{find_kakaotalk_main_hwnd, find_kakaotalk_process};
+use crate::process_watcher::{
+    find_kakaotalk_main_hwnd, find_kakaotalk_process, kakaotalk_process_image,
+};
 use crate::win32::{
     PhysicalCoordinates, class_name, is_qt6_window_class, is_window_visible, window_text,
 };
@@ -174,6 +173,7 @@ pub struct AdBlocker {
     main_hwnd: Option<HWND>,
     original: HashMap<isize, WindowState>,
     qt_crop: Option<QtWindowCrop>,
+    qt_frame_dirty: bool,
 }
 
 // SAFETY: HWND values are opaque Win32 handles that may be passed between
@@ -189,6 +189,7 @@ impl AdBlocker {
             main_hwnd: None,
             original: HashMap::new(),
             qt_crop: None,
+            qt_frame_dirty: true,
         }
     }
 
@@ -197,6 +198,7 @@ impl AdBlocker {
     }
 
     pub fn reset(&mut self) {
+        self.qt_frame_dirty = true;
         self.restore_qt_crop();
         self.main_hwnd = None;
         self.original.clear();
@@ -204,6 +206,10 @@ impl AdBlocker {
 
     pub fn has_pending_restore(&self) -> bool {
         self.qt_crop.is_some() || !self.original.is_empty()
+    }
+
+    pub fn take_qt_frame_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.qt_frame_dirty)
     }
 
     pub fn qt_visible_frame(&self) -> Option<QtVisibleFrame> {
@@ -243,12 +249,14 @@ impl AdBlocker {
     }
 
     pub fn apply_all(&mut self) {
+        self.qt_frame_dirty = true;
         if let Some(main) = self.locate_main_window() {
             self.apply(Some(main), window_pid(main));
         }
     }
 
     pub fn apply_for_pid(&mut self, pid: u32) {
+        self.qt_frame_dirty = true;
         let main = self
             .main_hwnd()
             .filter(|hwnd| window_pid(*hwnd) == pid)
@@ -306,6 +314,7 @@ impl AdBlocker {
     }
 
     pub fn restore_all(&mut self) {
+        self.qt_frame_dirty = true;
         self.restore_qt_crop();
         self.restore_matching(|_| true);
     }
@@ -1677,36 +1686,6 @@ fn update_window(hwnd: HWND) {
     // SAFETY: `hwnd` was verified live; None update-rect and update-region
     // mean "the entire window".
     let _ = unsafe { RedrawWindow(Some(hwnd), None, None, FLAGS) };
-}
-
-fn kakaotalk_process_image(pid: u32) -> Option<KakaoTalkClient> {
-    // SAFETY: OpenProcess with PROCESS_QUERY_LIMITED_INFORMATION is the
-    // documented minimum access for QueryFullProcessImageNameW.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-
-    let mut buf = [0u16; 1024];
-    let mut size: u32 = buf.len() as u32;
-    // SAFETY: `handle` is live; `size` bounds the write into `buf`.
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut size,
-        )
-    }
-    .is_ok();
-    // SAFETY: `handle` was returned by OpenProcess and is not used after
-    // CloseHandle.
-    let _ = unsafe { CloseHandle(handle) };
-
-    if !ok || size == 0 {
-        return None;
-    }
-    let full = String::from_utf16_lossy(&buf[..size as usize]);
-    full.rsplit(['\\', '/'])
-        .next()
-        .and_then(KakaoTalkClient::from_exe_name)
 }
 
 #[cfg(test)]
