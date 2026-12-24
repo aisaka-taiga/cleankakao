@@ -48,10 +48,10 @@ use windows::core::{PCWSTR, w};
 const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("CleanKakao");
 const RUN_REGISTRY_PATH: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_REGISTRY_VALUE: PCWSTR = w!("CleanKakao");
-const REAPPLY_INTERVAL: Duration = Duration::from_millis(1000);
-const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_millis(250);
-const CONFIG_RELOAD_BACKSTOP: Duration = Duration::from_secs(4);
-const MESSAGE_LOOP_WAIT_MS: u32 = 100;
+const REAPPLY_INTERVAL: Duration = Duration::from_millis(5000);
+const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_millis(2000);
+const CONFIG_RELOAD_BACKSTOP: Duration = Duration::from_secs(10);
+const MESSAGE_LOOP_WAIT_MS: u32 = 1000;
 const RESIZE_LOOP_WAIT_MS: u32 = 8;
 pub const SETTINGS_SUBPROCESS_FLAG: &str = "--settings";
 
@@ -324,29 +324,36 @@ fn run_message_loop(
         if let Some(frame) = frame
             && (frame.is_some() || !resize_grip::drag_active() || !blocking)
         {
-            let mut own_overlays = Vec::with_capacity(5);
+            let mut own_overlays = [windows::Win32::Foundation::HWND::default(); 5];
+            let mut overlay_count = 0usize;
             if let Some(hwnd) = outline.as_ref().and_then(WindowOutline::hwnd) {
-                own_overlays.push(hwnd);
+                own_overlays[overlay_count] = hwnd;
+                overlay_count += 1;
             }
             for grip in resize_grips.iter().flatten() {
                 if let Some(hwnd) = grip.hwnd() {
-                    own_overlays.push(hwnd);
+                    own_overlays[overlay_count] = hwnd;
+                    overlay_count += 1;
                 }
             }
             if let Some(outline) = &mut outline {
-                outline.sync(frame, &own_overlays);
+                outline.sync(frame, &own_overlays[..overlay_count]);
                 if let Some(hwnd) = outline.hwnd()
-                    && !own_overlays.contains(&hwnd)
+                    && !own_overlays[..overlay_count].contains(&hwnd)
+                    && overlay_count < own_overlays.len()
                 {
-                    own_overlays.push(hwnd);
+                    own_overlays[overlay_count] = hwnd;
+                    overlay_count += 1;
                 }
             }
             for grip in resize_grips.iter_mut().flatten() {
-                grip.sync(frame, &own_overlays);
+                grip.sync(frame, &own_overlays[..overlay_count]);
                 if let Some(hwnd) = grip.hwnd()
-                    && !own_overlays.contains(&hwnd)
+                    && !own_overlays[..overlay_count].contains(&hwnd)
+                    && overlay_count < own_overlays.len()
                 {
-                    own_overlays.push(hwnd);
+                    own_overlays[overlay_count] = hwnd;
+                    overlay_count += 1;
                 }
             }
         }

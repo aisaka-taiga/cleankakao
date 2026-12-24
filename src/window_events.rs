@@ -21,9 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::adblocker::AdBlocker;
 use crate::win32::{class_name, is_qt6_window_class, window_text};
 
-const PID_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
-const RESTORE_BURST_DURATION: Duration = Duration::from_millis(650);
-const RESTORE_BURST_INTERVAL: Duration = Duration::from_millis(75);
+const PID_REFRESH_INTERVAL: Duration = Duration::from_millis(2000);
+const RESTORE_BURST_DURATION: Duration = Duration::from_millis(400);
+const RESTORE_BURST_INTERVAL: Duration = Duration::from_millis(150);
 
 thread_local! {
     static EVENT_PENDING: Cell<bool> = const { Cell::new(false) };
@@ -40,9 +40,10 @@ pub fn start_reapply_worker(
         .name("window-event-reapply".into())
         .spawn(move || {
             let sync = || {
-                sync_adblocker_state(&adblocker, &blocking_enabled, &kakaotalk_pid);
-                // SAFETY: This posts a no-op to wake the tray GUI thread so its outline follows the crop.
-                let _ = unsafe { PostThreadMessageW(tray_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+                if sync_adblocker_state(&adblocker, &blocking_enabled, &kakaotalk_pid) {
+                    // SAFETY: This posts a no-op to wake the tray GUI thread so its outline follows the crop.
+                    let _ = unsafe { PostThreadMessageW(tray_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+                }
             };
             let mut hooks: Option<WinEventHooks> = None;
             let mut last_pid_refresh = Instant::now() - PID_REFRESH_INTERVAL;
@@ -106,7 +107,7 @@ fn sync_adblocker_state(
     adblocker: &Arc<Mutex<AdBlocker>>,
     blocking_enabled: &Arc<AtomicBool>,
     kakaotalk_pid: &Mutex<Option<u32>>,
-) {
+) -> bool {
     if let Ok(mut adblocker) = adblocker.lock() {
         if blocking_enabled.load(Ordering::Acquire) {
             let pid = *kakaotalk_pid.lock().unwrap();
@@ -116,7 +117,9 @@ fn sync_adblocker_state(
         } else {
             adblocker.restore_all();
         }
+        return adblocker.is_qt_frame_dirty();
     }
+    false
 }
 
 fn pump_messages(wait_for: Duration) {
@@ -254,6 +257,14 @@ fn should_reapply_for_event(event: u32, hwnd: HWND) -> bool {
         EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_LOCATIONCHANGE
     ) {
         return false;
+    }
+
+    if event == EVENT_OBJECT_LOCATIONCHANGE {
+        let class = class_name(hwnd);
+        return matches!(
+            class.as_str(),
+            "EVA_Window" | "EVA_Window_Dblclk" | "EVA_ChildWindow"
+        ) || is_qt6_window_class(&class);
     }
 
     is_relevant_kakaotalk_window(hwnd)
