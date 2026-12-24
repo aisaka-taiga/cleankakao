@@ -472,11 +472,12 @@ impl AdBlocker {
     }
 
     fn apply_qt_banner(&mut self, main: HWND, pid: u32) {
-        // Fast path: when our crop is already applied at the same DPI and
-        // window rect, the banner is still hidden, and the main window region
-        // still matches our crop, skip enumerating all thread windows and
-        // descendants.
-        if let Some(crop) = self.qt_crop
+        // Fast path: when our crop is already applied at the same DPI, the
+        // banner is still hidden, and the main window region still matches our
+        // crop, skip enumerating all thread windows, descendants, and DWM
+        // attributes. If the window only moved (same size), just record the
+        // new rect and mark the overlay dirty so outline/grips follow cleanly.
+        if let Some(mut crop) = self.qt_crop
             && crop.hwnd == main
             && crop.pid == pid
             && is_window(crop.banner_hwnd)
@@ -484,10 +485,24 @@ impl AdBlocker {
             && !is_window_visible(crop.banner_hwnd)
             // SAFETY: GetDpiForWindow reads the verified Qt main HWND's DPI.
             && unsafe { GetDpiForWindow(main) } == crop.dpi
-            && window_rect(main) == crop.last_window_rect
             && window_region(main) == crop.region()
         {
-            return;
+            let current_rect = {
+                let _coords = PhysicalCoordinates::enter();
+                window_rect(main)
+            };
+            if current_rect == crop.last_window_rect {
+                return;
+            }
+            if let (Some(prev), Some(curr)) = (crop.last_window_rect, current_rect)
+                && (prev.right - prev.left) == (curr.right - curr.left)
+                && (prev.bottom - prev.top) == (curr.bottom - curr.top)
+            {
+                crop.last_window_rect = Some(curr);
+                self.qt_crop = Some(crop);
+                self.qt_frame_dirty = true;
+                return;
+            }
         }
 
         let recent = self.qt_crop.filter(|crop| {
