@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use adblocker::AdBlocker;
 use config::{Config, ConfigChanges};
@@ -31,17 +31,20 @@ use tray::{Tray, TrayEvent};
 use updater::{DEFAULT_UPDATE_CHECK_INTERVAL, UpdateChecker};
 use window_outline::WindowOutline;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, WAIT_FAILED,
-    WAIT_TIMEOUT,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE, LPARAM,
+    WAIT_FAILED, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostQuitMessage,
-    QS_ALLINPUT, TranslateMessage, WM_QUIT,
+    PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_NULL, WM_QUIT,
 };
 use windows::core::{PCWSTR, w};
 
@@ -49,9 +52,8 @@ const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("CleanKakao");
 const RUN_REGISTRY_PATH: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_REGISTRY_VALUE: PCWSTR = w!("CleanKakao");
 const REAPPLY_INTERVAL: Duration = Duration::from_millis(5000);
-const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_millis(2000);
-const CONFIG_RELOAD_BACKSTOP: Duration = Duration::from_secs(10);
-const MESSAGE_LOOP_WAIT_MS: u32 = 1000;
+const CONFIG_RELOAD_INTERVAL: Duration = Duration::from_millis(5000);
+const MESSAGE_LOOP_WAIT_MS: u32 = 5000;
 const RESIZE_LOOP_WAIT_MS: u32 = 8;
 pub const SETTINGS_SUBPROCESS_FLAG: &str = "--settings";
 
@@ -95,8 +97,18 @@ fn main() {
     let adblocker = Arc::new(Mutex::new(AdBlocker::new(Arc::clone(&config))));
     let (config_updates, config_update_events) = channel();
 
-    let (mut tray, tray_events) = match Tray::with_active(blocking_enabled.load(Ordering::Acquire))
+    // SAFETY: Enable Per-Monitor V2 DPI awareness before creating the tray
+    // window and context menu so HiDPI displays render crisp menu text.
+    if let Err(e) =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
     {
+        warn!("failed to set process DPI awareness context: {e}");
+    }
+
+    // SAFETY: This thread owns the tray and its message queue.
+    let tray_thread = unsafe { GetCurrentThreadId() };
+    let (mut tray, tray_events) =
+        match Tray::with_active(blocking_enabled.load(Ordering::Acquire), tray_thread) {
         Ok(tray) => tray,
         Err(e) => {
             error!("failed to initialize tray: {e}");
@@ -137,15 +149,20 @@ fn main() {
         Arc::clone(&blocking_enabled),
         Arc::clone(&kakaotalk_pid),
         Arc::clone(&app_running),
-        // SAFETY: This thread owns the tray and its message queue.
-        unsafe { GetCurrentThreadId() },
+        tray_thread,
     );
-    let _config_reload_worker =
-        start_config_reload_worker(loaded_config, config_updates, Arc::clone(&app_running));
+    let _config_reload_worker = start_config_reload_worker(
+        loaded_config,
+        config_updates,
+        Arc::clone(&app_running),
+        tray_thread,
+    );
+    let updater_wake = Arc::new(tokio::sync::Notify::new());
     let _update_checker = UpdateChecker::current().start_periodic_check(
         DEFAULT_UPDATE_CHECK_INTERVAL,
         Arc::clone(&config),
         Arc::clone(&app_running),
+        Arc::clone(&updater_wake),
         args.iter()
             .any(|arg| arg == update_install::AUTO_ROLLBACK_FLAG),
     );
@@ -162,6 +179,7 @@ fn main() {
         adblocker,
         blocking_enabled,
         app_running,
+        updater_wake,
     );
 }
 
@@ -208,7 +226,10 @@ fn start_periodic_reapply_worker(
                 if kakaotalk_running.load(Ordering::Acquire) {
                     if blocking_enabled.load(Ordering::Acquire) {
                         apply_adblocker(&adblocker, &blocking_enabled);
-                    } else {
+                    } else if adblocker
+                        .lock()
+                        .is_ok_and(|blocker| blocker.has_pending_restore())
+                    {
                         restore_adblocker(&adblocker);
                     }
                 }
@@ -223,6 +244,7 @@ fn start_config_reload_worker(
     initial_config: Config,
     updates: Sender<Config>,
     app_running: Arc<AtomicBool>,
+    tray_thread: u32,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("config-reload".into())
@@ -231,23 +253,24 @@ fn start_config_reload_worker(
             let mut watch = ConfigChanges::watch(&config::config_dir());
             // Recheck after starting the watch so edits during startup aren't lost.
             let mut reload = true;
-            let mut last_read = Instant::now();
             while app_running.load(Ordering::Acquire) {
                 if reload {
                     let current = Config::load();
-                    last_read = Instant::now();
                     if current != last {
                         last = current.clone();
                         if updates.send(current).is_err() {
                             break;
                         }
+                        // SAFETY: Posts a no-op to wake the tray GUI thread immediately on config changes.
+                        let _ =
+                            unsafe { PostThreadMessageW(tray_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
                     }
                 }
                 reload = match watch
                     .as_ref()
                     .and_then(|watch| watch.wait(CONFIG_RELOAD_INTERVAL.as_millis() as u32))
                 {
-                    Some(changed) => changed || last_read.elapsed() >= CONFIG_RELOAD_BACKSTOP,
+                    Some(changed) => changed,
                     None => {
                         watch = None;
                         thread::sleep(CONFIG_RELOAD_INTERVAL);
@@ -267,6 +290,7 @@ fn run_message_loop(
     adblocker: Arc<Mutex<AdBlocker>>,
     blocking_enabled: Arc<AtomicBool>,
     app_running: Arc<AtomicBool>,
+    updater_wake: Arc<tokio::sync::Notify>,
 ) {
     let mut should_quit = false;
     let mut was_dragging = false;
@@ -300,7 +324,14 @@ fn run_message_loop(
         if should_quit {
             break;
         }
-        drain_config_updates(config_updates, tray, &config, &adblocker, &blocking_enabled);
+        drain_config_updates(
+            config_updates,
+            tray,
+            &config,
+            &adblocker,
+            &blocking_enabled,
+            &updater_wake,
+        );
 
         // Reapply paths flag the overlay for refresh. Only an active drag needs
         // the full window queries on every mouse-loop tick.
@@ -391,6 +422,7 @@ fn run_message_loop(
 
     blocking_enabled.store(false, Ordering::Release);
     app_running.store(false, Ordering::Release);
+    updater_wake.notify_one();
     drop(outline);
     drop(resize_grips);
     restore_adblocker(&adblocker);
@@ -402,6 +434,7 @@ fn drain_config_updates(
     config: &Arc<RwLock<Config>>,
     adblocker: &Arc<Mutex<AdBlocker>>,
     blocking_enabled: &Arc<AtomicBool>,
+    updater_wake: &tokio::sync::Notify,
 ) {
     while let Ok(reloaded) = config_updates.try_recv() {
         let previous = match config.write() {
@@ -420,6 +453,12 @@ fn drain_config_updates(
             if let Err(e) = sync_auto_start(reloaded.auto_start) {
                 warn!("failed to sync auto-start registration: {e}");
             }
+        }
+
+        if previous.check_update != reloaded.check_update
+            || previous.auto_install_updates != reloaded.auto_install_updates
+        {
+            updater_wake.notify_one();
         }
 
         let was_configured_active = previous.ad_block_banner || previous.ad_block_popup;

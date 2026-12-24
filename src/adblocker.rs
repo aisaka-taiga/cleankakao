@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use log::{debug, info};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE,
     DWMWA_NCRENDERING_ENABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -26,6 +26,9 @@ use windows::Win32::Graphics::Gdi::{
     GDI_REGION_TYPE, GetMonitorInfoW, GetWindowRgnBox, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
     REDRAW_WINDOW_FLAGS, RGN_ERROR, RedrawWindow, SIMPLEREGION, SetWindowRgn,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -46,8 +49,9 @@ use crate::process_watcher::{
     find_kakaotalk_main_hwnd, find_kakaotalk_process, kakaotalk_process_image,
 };
 use crate::win32::{
-    PhysicalCoordinates, class_name, is_hung_app_window, is_in_modal_loop, is_qt6_window_class,
-    is_window_cloaked, is_window_visible, window_text,
+    PhysicalCoordinates, class_name, class_name_wide, is_hung_app_window, is_in_modal_loop,
+    is_qt6_window_class, is_window_cloaked, is_window_visible, wide_eq_ascii,
+    wide_starts_with_ascii, window_text, window_text_wide,
 };
 
 // The bottom ad strip is covered by shrinking the main-view height by 31 px;
@@ -189,9 +193,54 @@ impl AdWindow {
     }
 }
 
+struct VerifiedProcess {
+    pid: u32,
+    client: KakaoTalkClient,
+    handle: HANDLE,
+}
+
+impl VerifiedProcess {
+    fn open(pid: u32) -> Option<Self> {
+        let client = kakaotalk_process_image(pid)?;
+        // SAFETY: OpenProcess returns an owned handle with only query and wait access.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )
+        }
+        .ok()?;
+        let process = Self {
+            pid,
+            client,
+            handle,
+        };
+        // Re-verify liveness and image identity on the cached handle to guard
+        // against PID reuse between the check above and OpenProcess.
+        if !process.is_alive() || kakaotalk_process_image(pid) != Some(client) {
+            return None;
+        }
+        Some(process)
+    }
+
+    fn is_alive(&self) -> bool {
+        // SAFETY: The handle stays open for this zero-timeout liveness check.
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT }
+    }
+}
+
+impl Drop for VerifiedProcess {
+    fn drop(&mut self) {
+        // SAFETY: This struct owns `handle` and closes it exactly once.
+        let _ = unsafe { CloseHandle(self.handle) };
+    }
+}
+
 pub struct AdBlocker {
     config: Arc<RwLock<Config>>,
     main_hwnd: Option<HWND>,
+    verified_process: Option<VerifiedProcess>,
     original: HashMap<isize, WindowState>,
     qt_crop: Option<QtWindowCrop>,
     qt_default_size_handled: HashSet<(isize, u32)>,
@@ -209,11 +258,28 @@ impl AdBlocker {
         Self {
             config,
             main_hwnd: None,
+            verified_process: None,
             original: HashMap::new(),
             qt_crop: None,
             qt_default_size_handled: HashSet::new(),
             qt_frame_dirty: true,
         }
+    }
+
+    fn resolve_client(&mut self, pid: u32) -> Option<KakaoTalkClient> {
+        if let Some(cached) = self.verified_process.as_ref()
+            && cached.pid == pid
+            && cached.is_alive()
+        {
+            return Some(cached.client);
+        }
+        if let Some(process) = VerifiedProcess::open(pid) {
+            let client = process.client;
+            self.verified_process = Some(process);
+            return Some(client);
+        }
+        self.verified_process = None;
+        kakaotalk_process_image(pid)
     }
 
     pub fn main_hwnd(&self) -> Option<HWND> {
@@ -224,6 +290,7 @@ impl AdBlocker {
         self.qt_frame_dirty = true;
         self.restore_qt_crop();
         self.main_hwnd = None;
+        self.verified_process = None;
         self.original.clear();
         self.qt_default_size_handled.clear();
     }
@@ -315,15 +382,18 @@ impl AdBlocker {
     }
 
     fn apply(&mut self, main: Option<HWND>, pid: u32) {
-        let Some(client) = kakaotalk_process_image(pid) else {
+        let Some(client) = self.resolve_client(pid) else {
             return;
         };
 
         self.prune_dead_original();
-        let cfg = self.config.read().unwrap().clone();
+        let (ad_block_banner, ad_block_popup) = {
+            let cfg = self.config.read().unwrap();
+            (cfg.ad_block_banner, cfg.ad_block_popup)
+        };
 
         if client == KakaoTalkClient::Qt6 {
-            if !cfg.ad_block_banner {
+            if !ad_block_banner {
                 self.restore_qt_crop();
                 self.restore_matching(|kind| kind == RestoreKind::QtBanner);
             } else if let Some(main) = main {
@@ -359,7 +429,7 @@ impl AdBlocker {
             return;
         }
 
-        if cfg.ad_block_popup {
+        if ad_block_popup {
             for ad in find_popup_ads(main, pid) {
                 self.remove_ad(&ad, pid);
             }
@@ -376,17 +446,18 @@ impl AdBlocker {
             return;
         };
 
-        if cfg.ad_block_banner {
+        if ad_block_banner {
             for ad in self.find_main_window_ads(main, pid) {
                 self.remove_ad(&ad, pid);
             }
         }
 
-        if cfg.ad_block_popup
+        if ad_block_popup
             && let Some(main_rect) = window_rect(main)
         {
+            let dpi = window_dpi(main);
             for hwnd in enum_related_process_windows(main, pid) {
-                if is_bottom_banner_frame(hwnd, main, &main_rect) {
+                if is_bottom_banner_frame(hwnd, main, &main_rect, dpi) {
                     self.remove_ad(&AdWindow::BannerSlot { hwnd }, pid);
                 }
             }
@@ -394,6 +465,9 @@ impl AdBlocker {
     }
 
     pub fn restore_all(&mut self) {
+        if !self.has_pending_restore() {
+            return;
+        }
         self.qt_frame_dirty = true;
         self.restore_qt_crop();
         self.restore_matching(|_| true);
@@ -410,7 +484,7 @@ impl AdBlocker {
             return;
         };
         if window_pid(hwnd) != crop.pid
-            || kakaotalk_process_image(crop.pid) != Some(KakaoTalkClient::Qt6)
+            || self.resolve_client(crop.pid) != Some(KakaoTalkClient::Qt6)
             || !self.config.read().is_ok_and(|config| config.ad_block_banner)
             || !is_window_visible(hwnd)
             || is_iconic(hwnd)
@@ -728,7 +802,7 @@ impl AdBlocker {
     fn restore_qt_crop(&mut self) {
         let Some(mut crop) = self.qt_crop else { return };
         if window_pid(crop.hwnd) == crop.pid
-            && kakaotalk_process_image(crop.pid) == Some(KakaoTalkClient::Qt6)
+            && self.resolve_client(crop.pid) == Some(KakaoTalkClient::Qt6)
         {
             if is_hung_app_window(crop.hwnd) {
                 return;
@@ -895,7 +969,7 @@ impl AdBlocker {
 
     fn locate_main_window(&mut self) -> Option<HWND> {
         if let Some(h) = self.main_hwnd {
-            if is_window(h) && kakaotalk_process_image(window_pid(h)).is_some() {
+            if is_window(h) && self.resolve_client(window_pid(h)).is_some() {
                 return Some(h);
             }
         }
@@ -918,6 +992,9 @@ impl AdBlocker {
         if main_width <= 0 || main_height <= 0 {
             return Vec::new();
         }
+        let dpi = window_dpi(main);
+        let shadow_pad = scale_for_dpi(LAYOUT_SHADOW_PADDING, dpi);
+        let bottom_pad = scale_for_dpi(MAIN_VIEW_BOTTOM_PADDING, dpi);
 
         let children = enum_direct_children(main);
         let mut out = Vec::new();
@@ -938,14 +1015,14 @@ impl AdBlocker {
                 has_known_main_view = true;
                 out.push(AdWindow::MainView {
                     hwnd: child,
-                    width: main_width - LAYOUT_SHADOW_PADDING,
-                    height: main_height - MAIN_VIEW_BOTTOM_PADDING,
+                    width: main_width - shadow_pad,
+                    height: main_height - bottom_pad,
                 });
             } else if text.starts_with("LockModeView") {
                 has_known_main_view = true;
                 out.push(AdWindow::MainView {
                     hwnd: child,
-                    width: main_width - LAYOUT_SHADOW_PADDING,
+                    width: main_width - shadow_pad,
                     height: main_height,
                 });
             }
@@ -953,7 +1030,7 @@ impl AdBlocker {
 
         if has_known_main_view {
             for child in children {
-                if self.is_direct_banner_slot(main, child, pid, &main_rect) {
+                if self.is_direct_banner_slot(main, child, pid, &main_rect, dpi) {
                     out.push(AdWindow::BannerSlot { hwnd: child });
                 }
             }
@@ -962,7 +1039,14 @@ impl AdBlocker {
         out
     }
 
-    fn is_direct_banner_slot(&self, main: HWND, child: HWND, pid: u32, main_rect: &RECT) -> bool {
+    fn is_direct_banner_slot(
+        &self,
+        main: HWND,
+        child: HWND,
+        pid: u32,
+        main_rect: &RECT,
+        dpi: u32,
+    ) -> bool {
         if window_pid(child) != pid || !is_window_visible(child) {
             return false;
         }
@@ -985,7 +1069,7 @@ impl AdBlocker {
             Some(r) => r,
             None => return false,
         };
-        is_bottom_banner_rect(main_rect, &rect)
+        is_bottom_banner_rect(main_rect, &rect, dpi)
     }
 
     fn remove_ad(&mut self, ad: &AdWindow, pid: u32) {
@@ -1840,23 +1924,77 @@ fn enum_direct_children(parent: HWND) -> Vec<HWND> {
 }
 
 fn has_descendant_class_prefix(hwnd: HWND, prefix: &str) -> bool {
-    enum_descendants(hwnd)
-        .into_iter()
-        .any(|child| class_name(child).starts_with(prefix))
+    struct Search<'a> {
+        prefix: &'a str,
+        found: bool,
+    }
+
+    unsafe extern "system" fn check(child: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to the live `Search` on the caller's stack.
+        let search = unsafe { &mut *(lparam.0 as *mut Search<'_>) };
+        let mut buf = [0u16; 256];
+        if wide_starts_with_ascii(class_name_wide(child, &mut buf), search.prefix) {
+            search.found = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut search = Search {
+        prefix,
+        found: false,
+    };
+    let lparam = LPARAM(&mut search as *mut Search<'_> as isize);
+    // SAFETY: `search` outlives this synchronous EnumChildWindows call.
+    let _ = unsafe { EnumChildWindows(Some(hwnd), Some(check), lparam) };
+    search.found
 }
 
 fn has_chrome_descendant(hwnd: HWND) -> bool {
-    enum_descendants(hwnd).into_iter().any(|child| {
-        let text = window_text(child);
-        text == "Chrome Legacy Window"
-    })
+    let mut found = false;
+
+    unsafe extern "system" fn check(child: HWND, lparam: LPARAM) -> BOOL {
+        let mut buf = [0u16; 512];
+        if wide_eq_ascii(window_text_wide(child, &mut buf), "Chrome Legacy Window") {
+            // SAFETY: `lparam` points to the live `bool` on the caller's stack.
+            unsafe { *(lparam.0 as *mut bool) = true };
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let lparam = LPARAM(&mut found as *mut bool as isize);
+    // SAFETY: `found` outlives this synchronous EnumChildWindows call.
+    let _ = unsafe { EnumChildWindows(Some(hwnd), Some(check), lparam) };
+    found
 }
 
-fn is_bottom_banner_rect(main_rect: &RECT, rect: &RECT) -> bool {
+fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: GetDpiForWindow reads the DPI of a live HWND and returns 0 on failure.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 { 96 } else { dpi }
+}
+
+fn scale_for_dpi(logical_px: i32, dpi: u32) -> i32 {
+    if dpi == 0 {
+        return logical_px;
+    }
+    ((i64::from(logical_px) * i64::from(dpi) + 48) / 96) as i32
+}
+
+fn to_logical_px(physical_px: i32, dpi: u32) -> i32 {
+    if dpi == 0 {
+        return physical_px;
+    }
+    ((i64::from(physical_px) * 96 + i64::from(dpi / 2)) / i64::from(dpi)) as i32
+}
+
+fn is_bottom_banner_rect(main_rect: &RECT, rect: &RECT, dpi: u32) -> bool {
     let main_width = main_rect.right - main_rect.left;
     let width = rect.right - rect.left;
-    let height = rect.bottom - rect.top;
-    let near_bottom = (main_rect.bottom - rect.bottom).abs() <= DIRECT_BANNER_BOTTOM_TOLERANCE_PX;
+    let height = to_logical_px(rect.bottom - rect.top, dpi);
+    let bottom_gap = to_logical_px((main_rect.bottom - rect.bottom).abs(), dpi);
+    let near_bottom = bottom_gap <= DIRECT_BANNER_BOTTOM_TOLERANCE_PX;
     let wide_enough = (width as f32) >= (main_width as f32) * DIRECT_BANNER_MIN_WIDTH_RATIO;
     let exact_height = DIRECT_BANNER_HEIGHTS
         .iter()
@@ -1868,6 +2006,7 @@ fn is_bottom_banner_rect(main_rect: &RECT, rect: &RECT) -> bool {
 struct PopupCtx {
     main: Option<HWND>,
     main_rect: Option<RECT>,
+    main_dpi: u32,
     pid: u32,
     seen: HashSet<isize>,
     out: Vec<AdWindow>,
@@ -1877,6 +2016,7 @@ fn find_popup_ads(main: Option<HWND>, pid: u32) -> Vec<AdWindow> {
     let mut ctx = PopupCtx {
         main,
         main_rect: main.and_then(window_rect),
+        main_dpi: main.map_or(96, window_dpi),
         pid,
         seen: HashSet::new(),
         out: Vec::new(),
@@ -1932,21 +2072,22 @@ fn enum_related_process_windows(main_hwnd: HWND, pid: u32) -> Vec<HWND> {
     ctx.out
 }
 
-fn is_bottom_banner_frame(hwnd: HWND, main: HWND, main_rect: &RECT) -> bool {
-    if !is_window_visible(hwnd) {
+fn is_bottom_banner_frame(hwnd: HWND, main: HWND, main_rect: &RECT, dpi: u32) -> bool {
+    if !is_window_visible(hwnd) || parent_hwnd(hwnd) != Some(main) {
         return false;
     }
-    if class_name(hwnd) != "EVA_Window_Dblclk" || !window_text(hwnd).is_empty() {
-        return false;
-    }
-    if parent_hwnd(hwnd) != Some(main) {
+    let mut class_buf = [0u16; 256];
+    let mut text_buf = [0u16; 512];
+    if !wide_eq_ascii(class_name_wide(hwnd, &mut class_buf), "EVA_Window_Dblclk")
+        || !window_text_wide(hwnd, &mut text_buf).is_empty()
+    {
         return false;
     }
     let rect = match window_rect(hwnd) {
         Some(r) => r,
         None => return false,
     };
-    is_bottom_banner_rect(main_rect, &rect)
+    is_bottom_banner_rect(main_rect, &rect, dpi)
 }
 
 unsafe extern "system" fn collect_popup(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -1972,8 +2113,9 @@ unsafe extern "system" fn collect_popup(hwnd: HWND, lparam: LPARAM) -> BOOL {
         Some(r) => r,
         None => return BOOL(1),
     };
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
+    let popup_dpi = window_dpi(hwnd);
+    let w = to_logical_px(rect.right - rect.left, popup_dpi);
+    let h = to_logical_px(rect.bottom - rect.top, popup_dpi);
     if !(POPUP_MIN_DIM..=POPUP_MAX_DIM).contains(&w)
         || !(POPUP_MIN_DIM..=POPUP_MAX_DIM).contains(&h)
     {
@@ -1989,7 +2131,7 @@ unsafe extern "system" fn collect_popup(hwnd: HWND, lparam: LPARAM) -> BOOL {
         && ctx
             .main_rect
             .as_ref()
-            .is_some_and(|main| is_bottom_banner_rect(main, &rect))
+            .is_some_and(|main| is_bottom_banner_rect(main, &rect, ctx.main_dpi))
     {
         return BOOL(1);
     }
@@ -2000,7 +2142,7 @@ unsafe extern "system" fn collect_popup(hwnd: HWND, lparam: LPARAM) -> BOOL {
         _ => false,
     };
     let is_ad = (is_kakaotalk_ad_popup_shape && has_chrome_descendant(hwnd))
-        || is_corner_rich_popup(hwnd, &class, &title, &rect);
+        || is_corner_rich_popup(hwnd, &class, &title, &rect, popup_dpi);
     if !is_ad {
         return BOOL(1);
     }
@@ -2013,11 +2155,11 @@ unsafe extern "system" fn collect_popup(hwnd: HWND, lparam: LPARAM) -> BOOL {
     BOOL(1)
 }
 
-fn is_corner_rich_popup(hwnd: HWND, class: &str, title: &str, rect: &RECT) -> bool {
+fn is_corner_rich_popup(hwnd: HWND, class: &str, title: &str, rect: &RECT, dpi: u32) -> bool {
     if !matches!(class, "EVA_Window" | "EVA_Window_Dblclk") || !title.is_empty() {
         return false;
     }
-    if !monitor_work_area(hwnd).is_some_and(|work| is_corner_anchored(&work, rect)) {
+    if !monitor_work_area(hwnd).is_some_and(|work| is_corner_anchored(&work, rect, dpi)) {
         return false;
     }
     enum_direct_children(hwnd).into_iter().any(|child| {
@@ -2028,9 +2170,9 @@ fn is_corner_rich_popup(hwnd: HWND, class: &str, title: &str, rect: &RECT) -> bo
     })
 }
 
-fn is_corner_anchored(work: &RECT, rect: &RECT) -> bool {
-    (work.right - rect.right).abs() <= RICH_POP_CORNER_TOLERANCE_PX
-        && (work.bottom - rect.bottom).abs() <= RICH_POP_CORNER_TOLERANCE_PX
+fn is_corner_anchored(work: &RECT, rect: &RECT, dpi: u32) -> bool {
+    to_logical_px((work.right - rect.right).abs(), dpi) <= RICH_POP_CORNER_TOLERANCE_PX
+        && to_logical_px((work.bottom - rect.bottom).abs(), dpi) <= RICH_POP_CORNER_TOLERANCE_PX
 }
 
 fn is_rich_pop_content_rect(frame: &RECT, content: &RECT) -> bool {
@@ -2353,24 +2495,24 @@ mod tests {
         let main = rect(100, 100, 700, 900);
         let banner = rect(120, 809, 680, 900);
 
-        assert!(is_bottom_banner_rect(&main, &banner));
+        assert!(is_bottom_banner_rect(&main, &banner, 96));
     }
 
     #[test]
     fn bottom_banner_rect_allows_small_height_and_bottom_tolerance() {
         let main = rect(0, 0, 600, 800);
 
-        assert!(is_bottom_banner_rect(&main, &rect(0, 707, 600, 798)));
-        assert!(is_bottom_banner_rect(&main, &rect(0, 709, 600, 802)));
+        assert!(is_bottom_banner_rect(&main, &rect(0, 707, 600, 798), 96));
+        assert!(is_bottom_banner_rect(&main, &rect(0, 709, 600, 802), 96));
     }
 
     #[test]
     fn bottom_banner_rect_rejects_wrong_height_bottom_or_width() {
         let main = rect(0, 0, 600, 800);
 
-        assert!(!is_bottom_banner_rect(&main, &rect(0, 680, 600, 800)));
-        assert!(!is_bottom_banner_rect(&main, &rect(0, 709, 600, 780)));
-        assert!(!is_bottom_banner_rect(&main, &rect(0, 709, 419, 800)));
+        assert!(!is_bottom_banner_rect(&main, &rect(0, 680, 600, 800), 96));
+        assert!(!is_bottom_banner_rect(&main, &rect(0, 709, 600, 780), 96));
+        assert!(!is_bottom_banner_rect(&main, &rect(0, 709, 419, 800), 96));
     }
 
     #[test]
@@ -2380,17 +2522,48 @@ mod tests {
         for height in [89, 91, 93, 98, 100, 102] {
             assert!(is_bottom_banner_rect(
                 &main,
-                &rect(0, 800 - height, 600, 800)
+                &rect(0, 800 - height, 600, 800),
+                96
             ));
         }
         for height in [88, 94, 97, 103, 120, 150] {
             assert!(!is_bottom_banner_rect(
                 &main,
-                &rect(0, 800 - height, 600, 800)
+                &rect(0, 800 - height, 600, 800),
+                96
             ));
         }
-        assert!(!is_bottom_banner_rect(&main, &rect(0, 650, 419, 800)));
-        assert!(!is_bottom_banner_rect(&main, &rect(0, 630, 600, 780)));
+        assert!(!is_bottom_banner_rect(&main, &rect(0, 650, 419, 800), 96));
+        assert!(!is_bottom_banner_rect(&main, &rect(0, 630, 600, 780), 96));
+    }
+
+    #[test]
+    fn bottom_banner_rect_scales_across_hidpi() {
+        // 125% (120 DPI): 100 logical px -> 125 physical px.
+        let main_125 = rect(0, 0, 750, 1000);
+        assert!(is_bottom_banner_rect(
+            &main_125,
+            &rect(0, 875, 750, 1000),
+            120
+        ));
+        assert!(!is_bottom_banner_rect(
+            &main_125,
+            &rect(0, 850, 750, 1000),
+            120
+        ));
+
+        // 150% (144 DPI): 100 logical px -> 150 physical px.
+        let main_150 = rect(0, 0, 900, 1200);
+        assert!(is_bottom_banner_rect(
+            &main_150,
+            &rect(0, 1050, 900, 1200),
+            144
+        ));
+        assert!(!is_bottom_banner_rect(
+            &main_150,
+            &rect(0, 1000, 900, 1200),
+            144
+        ));
     }
 
     #[test]
@@ -2399,8 +2572,24 @@ mod tests {
         let work = rect(0, 0, 2560, 1392);
         let card = rect(2250, 1180, 2550, 1369);
 
-        assert!(is_corner_anchored(&work, &card));
+        assert!(is_corner_anchored(&work, &card, 96));
         assert!(is_rich_pop_content_rect(&card, &card));
+    }
+
+    #[test]
+    fn rich_pop_corner_anchor_scales_at_hidpi() {
+        // At 150% (144 DPI), 64 logical px tolerance -> 96 physical px.
+        let work = rect(0, 0, 3840, 2088);
+        assert!(is_corner_anchored(
+            &work,
+            &rect(3300, 1716, 3750, 1998),
+            144
+        ));
+        assert!(!is_corner_anchored(
+            &work,
+            &rect(3200, 1600, 3650, 1882),
+            144
+        ));
     }
 
     #[test]
@@ -2408,9 +2597,9 @@ mod tests {
         let work = rect(0, 0, 2560, 1392);
 
         // Centered dialog of the same size.
-        assert!(!is_corner_anchored(&work, &rect(1130, 600, 1430, 789)));
+        assert!(!is_corner_anchored(&work, &rect(1130, 600, 1430, 789), 96));
         // Bottom-left corner.
-        assert!(!is_corner_anchored(&work, &rect(10, 1180, 310, 1369)));
+        assert!(!is_corner_anchored(&work, &rect(10, 1180, 310, 1369), 96));
         // Short message-alert strip in the same corner.
         let alert = rect(2250, 1279, 2550, 1369);
         assert!(!is_rich_pop_content_rect(&alert, &alert));

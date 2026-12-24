@@ -22,6 +22,7 @@ const USER_AGENT: &str = concat!("CleanKakao/", env!("CARGO_PKG_VERSION"));
 const RELEASES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 const TOAST_APP_ID: &str = "CleanKakao";
 const PREFERENCES_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_IDLE_WAIT: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
@@ -144,6 +145,7 @@ impl UpdateChecker {
         interval: Duration,
         config: Arc<RwLock<Config>>,
         app_running: Arc<AtomicBool>,
+        wake: Arc<tokio::sync::Notify>,
         recovered_from_auto_update: bool,
     ) -> thread::JoinHandle<()> {
         thread::Builder::new()
@@ -164,6 +166,7 @@ impl UpdateChecker {
                     interval,
                     &config,
                     &app_running,
+                    &wake,
                     recovered_from_auto_update,
                 ));
             })
@@ -175,6 +178,7 @@ impl UpdateChecker {
         interval: Duration,
         config: &RwLock<Config>,
         app_running: &AtomicBool,
+        wake: &tokio::sync::Notify,
         recovered_from_auto_update: bool,
     ) {
         let mut last_check = recovered_from_auto_update.then(Instant::now);
@@ -222,7 +226,20 @@ impl UpdateChecker {
                 }
             }
 
-            tokio::time::sleep(PREFERENCES_POLL_INTERVAL).await;
+            let wait_for = if auto_install && pending.is_some() && ui::settings_open() {
+                PREFERENCES_POLL_INTERVAL
+            } else if check_enabled {
+                last_check
+                    .map_or(Duration::ZERO, |last| interval.saturating_sub(last.elapsed()))
+                    .min(MAX_IDLE_WAIT)
+            } else {
+                MAX_IDLE_WAIT
+            };
+
+            tokio::select! {
+                _ = tokio::time::sleep(wait_for) => {}
+                _ = wake.notified() => {}
+            }
         }
     }
 }

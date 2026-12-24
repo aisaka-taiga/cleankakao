@@ -24,7 +24,9 @@ const MAIN_HWND_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAIN_HWND_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const STARTUP_APPLY_WINDOW: Duration = Duration::from_secs(5);
 const STARTUP_APPLY_INTERVAL: Duration = Duration::from_millis(100);
-const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const QT_WAIT_FOR_EXIT_MS: u32 = 5000;
+const SNAPSHOT_FALLBACK_POLLS: u32 = 3;
 
 type LifecycleCallback = Box<dyn FnMut() + Send + 'static>;
 type CallbackSlot = Arc<Mutex<Option<LifecycleCallback>>>;
@@ -99,7 +101,18 @@ impl ProcessWatcher {
             .name("process-watcher".into())
             .spawn(move || {
                 let mut qt_process = None::<WatchedQtProcess>;
+                let mut snapshot_countdown: u32 = 0;
                 while app_running.load(Ordering::Acquire) {
+                    if is_running.load(Ordering::Acquire)
+                        && let Some(process) = qt_process.as_ref()
+                    {
+                        if !process.wait_for_exit(QT_WAIT_FOR_EXIT_MS) {
+                            continue;
+                        }
+                        qt_process = None;
+                    }
+
+                    let cached_pid = *kakaotalk_pid.lock().unwrap();
                     let pid_now = qt_process
                         .as_ref()
                         .filter(|process| {
@@ -107,14 +120,22 @@ impl ProcessWatcher {
                         })
                         .map(|process| process.pid)
                         .or_else(|| {
-                            let found = find_kakaotalk_client();
+                            let found = if let Some(found) = find_kakaotalk_client_by_window() {
+                                snapshot_countdown = SNAPSHOT_FALLBACK_POLLS;
+                                Some(found)
+                            } else if cached_pid.is_some() || snapshot_countdown == 0 {
+                                snapshot_countdown = SNAPSHOT_FALLBACK_POLLS;
+                                find_kakaotalk_client()
+                            } else {
+                                snapshot_countdown -= 1;
+                                None
+                            };
                             qt_process = match found {
                                 Some((pid, KakaoTalkClient::Qt6)) => WatchedQtProcess::open(pid),
                                 _ => None,
                             };
                             found.map(|(pid, _)| pid)
                         });
-                    let cached_pid = *kakaotalk_pid.lock().unwrap();
 
                     if pid_now != cached_pid {
                         *kakaotalk_pid.lock().unwrap() = None;
@@ -174,6 +195,11 @@ impl WatchedQtProcess {
     fn is_running(&self) -> bool {
         // SAFETY: The handle stays open for the zero-timeout liveness check.
         unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT }
+    }
+
+    fn wait_for_exit(&self, timeout_ms: u32) -> bool {
+        // SAFETY: The handle stays open while waiting for process exit or timeout.
+        unsafe { WaitForSingleObject(self.handle, timeout_ms) != WAIT_TIMEOUT }
     }
 }
 
@@ -251,6 +277,34 @@ pub fn find_kakaotalk_process() -> Option<u32> {
     find_kakaotalk_client().map(|(pid, _)| pid)
 }
 
+fn find_kakaotalk_client_by_window() -> Option<(u32, KakaoTalkClient)> {
+    let titles: [PCWSTR; 3] = [w!("카카오톡"), w!("KakaoTalk"), w!("カカオトーク")];
+    let mut legacy = None;
+
+    for title in titles {
+        let mut previous = None;
+        // SAFETY: `title` is static UTF-16. With no parent or class, the
+        // search walks top-level windows of any class with this title.
+        while let Ok(hwnd) = unsafe { FindWindowExW(None, previous, PCWSTR::null(), title) } {
+            let mut owner_pid: u32 = 0;
+            // SAFETY: `hwnd` was just returned non-null by FindWindowExW and
+            // `owner_pid` is a live stack u32.
+            let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
+            if owner_pid != 0 {
+                match kakaotalk_process_image(owner_pid) {
+                    Some(KakaoTalkClient::Qt6) => return Some((owner_pid, KakaoTalkClient::Qt6)),
+                    Some(KakaoTalkClient::Legacy) if legacy.is_none() => {
+                        legacy = Some((owner_pid, KakaoTalkClient::Legacy));
+                    }
+                    _ => {}
+                }
+            }
+            previous = Some(hwnd);
+        }
+    }
+    legacy
+}
+
 fn find_kakaotalk_client() -> Option<(u32, KakaoTalkClient)> {
     // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` is documented
     // to return a system-wide process snapshot HANDLE that the caller owns
@@ -283,8 +337,7 @@ fn find_kakaotalk_client() -> Option<(u32, KakaoTalkClient)> {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(entry.szExeFile.len());
-            match KakaoTalkClient::from_exe_name(&String::from_utf16_lossy(&entry.szExeFile[..len]))
-            {
+            match KakaoTalkClient::from_exe_name_wide(&entry.szExeFile[..len]) {
                 Some(KakaoTalkClient::Qt6) => {
                     found = Some((entry.th32ProcessID, KakaoTalkClient::Qt6));
                     break;
@@ -333,10 +386,12 @@ fn process_image(handle: HANDLE) -> Option<KakaoTalkClient> {
         )
     }
     .ok()?;
-    let full = String::from_utf16_lossy(&buf[..size as usize]);
-    full.rsplit(['\\', '/'])
+    let slice = &buf[..size as usize];
+    let file_name = slice
+        .rsplit(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
         .next()
-        .and_then(KakaoTalkClient::from_exe_name)
+        .unwrap_or(slice);
+    KakaoTalkClient::from_exe_name_wide(file_name)
 }
 
 /// Find the KakaoTalk main window by one of its localised titles and confirm

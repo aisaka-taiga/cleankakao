@@ -7,7 +7,10 @@ use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon as NativeTrayIcon, TrayIconBuilder, TrayIconEvent,
 };
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, LR_DEFAULTCOLOR};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconFromResourceEx, LR_DEFAULTCOLOR, PostThreadMessageW, WM_NULL,
+};
 
 use crate::ico;
 
@@ -34,7 +37,7 @@ pub enum TrayEvent {
 
 impl Tray {
     /// Build the tray icon with an explicit initial blocking state.
-    pub fn with_active(active: bool) -> TrayResult<(Self, Receiver<TrayEvent>)> {
+    pub fn with_active(active: bool, tray_thread: u32) -> TrayResult<(Self, Receiver<TrayEvent>)> {
         let (sender, receiver) = channel();
         let sender = Arc::new(Mutex::new(sender));
 
@@ -58,6 +61,7 @@ impl Tray {
 
         install_menu_event_handler(
             Arc::clone(&sender),
+            tray_thread,
             MenuIds {
                 blocking: blocking_id,
                 settings: settings_id,
@@ -65,7 +69,7 @@ impl Tray {
                 quit: quit_id,
             },
         );
-        install_tray_event_handler(Arc::clone(&sender));
+        install_tray_event_handler(Arc::clone(&sender), tray_thread);
 
         let tray_icon = TrayIconBuilder::new()
             .with_tooltip(tooltip_for_active(active))
@@ -105,7 +109,11 @@ struct MenuIds {
     quit: muda::MenuId,
 }
 
-fn install_menu_event_handler(sender: Arc<Mutex<Sender<TrayEvent>>>, ids: MenuIds) {
+fn install_menu_event_handler(
+    sender: Arc<Mutex<Sender<TrayEvent>>>,
+    tray_thread: u32,
+    ids: MenuIds,
+) {
     MenuEvent::set_event_handler(Some(move |event: muda::MenuEvent| {
         let event_id = event.id();
         let tray_event = if event_id == &ids.blocking {
@@ -121,12 +129,12 @@ fn install_menu_event_handler(sender: Arc<Mutex<Sender<TrayEvent>>>, ids: MenuId
         };
 
         if let Some(event) = tray_event {
-            send_event(&sender, event);
+            send_event(&sender, tray_thread, event);
         }
     }));
 }
 
-fn install_tray_event_handler(sender: Arc<Mutex<Sender<TrayEvent>>>) {
+fn install_tray_event_handler(sender: Arc<Mutex<Sender<TrayEvent>>>, tray_thread: u32) {
     // A single left-click toggles blocking immediately. Settings is reached via
     // the right-click context menu, so double-click is intentionally ignored:
     // the Windows shell reports a double-click as Click + DoubleClick + a
@@ -138,15 +146,17 @@ fn install_tray_event_handler(sender: Arc<Mutex<Sender<TrayEvent>>>) {
             ..
         } = event
         {
-            send_event(&sender, TrayEvent::ToggleBlocking);
+            send_event(&sender, tray_thread, TrayEvent::ToggleBlocking);
         }
     }));
 }
 
-fn send_event(sender: &Arc<Mutex<Sender<TrayEvent>>>, event: TrayEvent) {
+fn send_event(sender: &Arc<Mutex<Sender<TrayEvent>>>, tray_thread: u32, event: TrayEvent) {
     if let Ok(sender) = sender.lock() {
         let _ = sender.send(event);
     }
+    // SAFETY: Posts a no-op message to wake the tray GUI thread immediately.
+    let _ = unsafe { PostThreadMessageW(tray_thread, WM_NULL, WPARAM(0), LPARAM(0)) };
 }
 
 fn tooltip_for_active(active: bool) -> &'static str {

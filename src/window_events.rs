@@ -19,14 +19,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::adblocker::AdBlocker;
-use crate::win32::{class_name, is_qt6_window_class, window_text};
+use crate::win32::{
+    class_name_wide, is_qt6_window_class_wide, wide_eq_ascii, wide_starts_with_ascii,
+    window_text_wide,
+};
 
-const PID_REFRESH_INTERVAL: Duration = Duration::from_millis(2000);
+const PID_REFRESH_INTERVAL: Duration = Duration::from_millis(5000);
 const RESTORE_BURST_DURATION: Duration = Duration::from_millis(400);
 const RESTORE_BURST_INTERVAL: Duration = Duration::from_millis(150);
 
+const PENDING_NONE: u8 = 0;
+const PENDING_SYNC: u8 = 1;
+const PENDING_BURST: u8 = 2;
+
 thread_local! {
-    static EVENT_PENDING: Cell<bool> = const { Cell::new(false) };
+    static EVENT_PENDING: Cell<u8> = const { Cell::new(PENDING_NONE) };
 }
 
 pub fn start_reapply_worker(
@@ -86,11 +93,19 @@ pub fn start_reapply_worker(
 
                 pump_messages(wait_for);
 
-                if take_event_pending() {
-                    debug!("KakaoTalk window event observed; syncing ad blocker state");
-                    sync();
-                    burst_until = Some(Instant::now() + RESTORE_BURST_DURATION);
-                    continue;
+                match take_event_pending() {
+                    PENDING_BURST => {
+                        debug!("KakaoTalk window event observed; syncing ad blocker state (burst)");
+                        sync();
+                        burst_until = Some(Instant::now() + RESTORE_BURST_DURATION);
+                        continue;
+                    }
+                    PENDING_SYNC => {
+                        debug!("KakaoTalk window event observed; syncing ad blocker state");
+                        sync();
+                        continue;
+                    }
+                    _ => {}
                 }
 
                 if burst_until.is_some_and(|deadline| Instant::now() < deadline) {
@@ -145,19 +160,19 @@ fn pump_messages(wait_for: Duration) {
 }
 
 fn clear_event_pending() {
-    EVENT_PENDING.with(|pending| pending.set(false));
+    EVENT_PENDING.with(|pending| pending.set(PENDING_NONE));
 }
 
-fn set_event_pending() {
-    EVENT_PENDING.with(|pending| pending.set(true));
-}
-
-fn take_event_pending() -> bool {
+fn upgrade_event_pending(level: u8) {
     EVENT_PENDING.with(|pending| {
-        let value = pending.get();
-        pending.set(false);
-        value
-    })
+        if level > pending.get() {
+            pending.set(level);
+        }
+    });
+}
+
+fn take_event_pending() -> u8 {
+    EVENT_PENDING.with(|pending| pending.replace(PENDING_NONE))
 }
 
 struct WinEventHooks {
@@ -235,53 +250,81 @@ unsafe extern "system" fn win_event_proc(
     if idobject != OBJID_WINDOW.0 || idchild != CHILDID_SELF as i32 {
         return;
     }
-    // One pending reapply scans the current KakaoTalk windows for the whole batch.
-    if !EVENT_PENDING.get() && should_reapply_for_event(event, hwnd) {
-        set_event_pending();
+    let current = EVENT_PENDING.get();
+    if current == PENDING_BURST {
+        return;
+    }
+    let level = pending_level_for_event(event, hwnd);
+    if level > current {
+        upgrade_event_pending(level);
     }
 }
 
-fn should_reapply_for_event(event: u32, hwnd: HWND) -> bool {
-    if matches!(
-        event,
-        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND
-    ) {
-        return true;
+fn pending_level_for_event(event: u32, hwnd: HWND) -> u8 {
+    if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MINIMIZEEND) {
+        return PENDING_BURST;
+    }
+    if event == EVENT_SYSTEM_MINIMIZESTART {
+        return PENDING_SYNC;
     }
     if matches!(event, EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND) {
-        return is_qt6_window_class(&class_name(hwnd));
+        let mut buf = [0u16; 256];
+        if is_qt6_window_class_wide(class_name_wide(hwnd, &mut buf)) {
+            return if event == EVENT_SYSTEM_MOVESIZEEND {
+                PENDING_BURST
+            } else {
+                PENDING_SYNC
+            };
+        }
+        return PENDING_NONE;
     }
 
     if !matches!(
         event,
         EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_LOCATIONCHANGE
     ) {
-        return false;
+        return PENDING_NONE;
     }
 
     if event == EVENT_OBJECT_LOCATIONCHANGE {
-        let class = class_name(hwnd);
-        return matches!(
-            class.as_str(),
-            "EVA_Window" | "EVA_Window_Dblclk" | "EVA_ChildWindow"
-        ) || is_qt6_window_class(&class);
+        let mut buf = [0u16; 256];
+        let class = class_name_wide(hwnd, &mut buf);
+        return if wide_eq_ascii(class, "EVA_Window")
+            || wide_eq_ascii(class, "EVA_Window_Dblclk")
+            || wide_eq_ascii(class, "EVA_ChildWindow")
+            || is_qt6_window_class_wide(class)
+        {
+            PENDING_BURST
+        } else {
+            PENDING_NONE
+        };
     }
 
-    is_relevant_kakaotalk_window(hwnd)
+    if is_relevant_kakaotalk_window(hwnd) {
+        if matches!(event, EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW) {
+            PENDING_BURST
+        } else {
+            PENDING_SYNC
+        }
+    } else {
+        PENDING_NONE
+    }
 }
 
 fn is_relevant_kakaotalk_window(hwnd: HWND) -> bool {
-    let class = class_name(hwnd);
-    if matches!(
-        class.as_str(),
-        "EVA_Window" | "EVA_Window_Dblclk" | "EVA_ChildWindow"
-    ) || is_qt6_window_class(&class)
-        || class.starts_with("Chrome_RenderWidgetHost")
-        || class.starts_with("Chrome_WidgetWin")
-        || class == "Chrome Legacy Window"
+    let mut class_buf = [0u16; 256];
+    let class = class_name_wide(hwnd, &mut class_buf);
+    if wide_eq_ascii(class, "EVA_Window")
+        || wide_eq_ascii(class, "EVA_Window_Dblclk")
+        || wide_eq_ascii(class, "EVA_ChildWindow")
+        || is_qt6_window_class_wide(class)
+        || wide_starts_with_ascii(class, "Chrome_RenderWidgetHost")
+        || wide_starts_with_ascii(class, "Chrome_WidgetWin")
+        || wide_eq_ascii(class, "Chrome Legacy Window")
     {
         return true;
     }
 
-    window_text(hwnd) == "Chrome Legacy Window"
+    let mut text_buf = [0u16; 512];
+    wide_eq_ascii(window_text_wide(hwnd, &mut text_buf), "Chrome Legacy Window")
 }

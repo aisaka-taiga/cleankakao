@@ -28,26 +28,54 @@ impl Drop for PhysicalCoordinates {
     }
 }
 
-pub fn class_name(hwnd: HWND) -> String {
-    let mut buf = [0u16; 256];
+pub fn class_name_wide<'a>(hwnd: HWND, buf: &'a mut [u16; 256]) -> &'a [u16] {
     // SAFETY: `buf` is a live stack array; GetClassNameW writes at most
     // buf.len() - 1 UTF-16 code units.
-    let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    if len == 0 {
+    let len = unsafe { GetClassNameW(hwnd, buf) } as usize;
+    &buf[..len.min(buf.len())]
+}
+
+pub fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let wide = class_name_wide(hwnd, &mut buf);
+    if wide.is_empty() {
         return String::new();
     }
-    String::from_utf16_lossy(&buf[..len.min(buf.len())])
+    String::from_utf16_lossy(wide)
+}
+
+pub fn window_text_wide<'a>(hwnd: HWND, buf: &'a mut [u16; 512]) -> &'a [u16] {
+    // SAFETY: `buf` is a live stack array; GetWindowTextW writes at most
+    // buf.len() - 1 UTF-16 code units.
+    let len = unsafe { GetWindowTextW(hwnd, buf) } as usize;
+    &buf[..len.min(buf.len())]
 }
 
 pub fn window_text(hwnd: HWND) -> String {
     let mut buf = [0u16; 512];
-    // SAFETY: `buf` is a live stack array; GetWindowTextW writes at most
-    // buf.len() - 1 UTF-16 code units.
-    let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
-    if len == 0 {
+    let wide = window_text_wide(hwnd, &mut buf);
+    if wide.is_empty() {
         return String::new();
     }
-    String::from_utf16_lossy(&buf[..len.min(buf.len())])
+    String::from_utf16_lossy(wide)
+}
+
+pub fn wide_eq_ascii(wide: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    wide.len() == bytes.len()
+        && wide
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&w, &b)| w == u16::from(b))
+}
+
+pub fn wide_starts_with_ascii(wide: &[u16], prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    wide.len() >= bytes.len()
+        && wide
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&w, &b)| w == u16::from(b))
 }
 
 pub fn is_window_visible(hwnd: HWND) -> bool {
@@ -169,9 +197,43 @@ pub fn overlay_z_order(overlay: HWND, owner: HWND, own_overlays: &[HWND]) -> Ove
     }
 }
 
+pub fn is_qt6_window_class_wide(class: &[u16]) -> bool {
+    const PREFIX: &[u8] = b"Qt6";
+    const SUFFIX: &[u8] = b"QWindowIcon";
+    if class.len() < PREFIX.len() + SUFFIX.len() {
+        return false;
+    }
+    let (head, rest) = class.split_at(PREFIX.len());
+    let (mid, tail) = rest.split_at(rest.len() - SUFFIX.len());
+    head.iter().zip(PREFIX).all(|(&w, &b)| w == u16::from(b))
+        && tail.iter().zip(SUFFIX).all(|(&w, &b)| w == u16::from(b))
+        && mid.iter().all(|&w| (u16::from(b'0')..=u16::from(b'9')).contains(&w))
+}
+
 pub fn is_qt6_window_class(class: &str) -> bool {
     class
         .strip_prefix("Qt6")
         .and_then(|suffix| suffix.strip_suffix("QWindowIcon"))
         .is_some_and(|version| version.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn wide_ascii_helpers_match_expected_strings() {
+        assert!(wide_eq_ascii(&to_wide("EVA_Window"), "EVA_Window"));
+        assert!(!wide_eq_ascii(&to_wide("EVA_Window_Dblclk"), "EVA_Window"));
+        assert!(wide_starts_with_ascii(&to_wide("Chrome_WidgetWin_0"), "Chrome_WidgetWin"));
+        assert!(!wide_starts_with_ascii(&to_wide("EVA_Window"), "Chrome_"));
+        assert!(is_qt6_window_class_wide(&to_wide("Qt672QWindowIcon")));
+        assert!(is_qt6_window_class_wide(&to_wide("Qt6QWindowIcon")));
+        assert!(!is_qt6_window_class_wide(&to_wide("Qt572QWindowIcon")));
+        assert!(!is_qt6_window_class_wide(&to_wide("Qt6xQWindowIcon")));
+    }
 }
