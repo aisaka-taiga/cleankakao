@@ -345,6 +345,7 @@ fn process_image(handle: HANDLE) -> Option<KakaoTalkClient> {
 /// other process that happens to share the title.
 pub fn find_kakaotalk_main_hwnd(pid: u32) -> Option<HWND> {
     let titles: [PCWSTR; 3] = [w!("카카오톡"), w!("KakaoTalk"), w!("カカオトーク")];
+    let mut fallback = None;
 
     for title in titles {
         let mut previous = None;
@@ -359,12 +360,15 @@ pub fn find_kakaotalk_main_hwnd(pid: u32) -> Option<HWND> {
             let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
 
             if owner_pid == pid {
-                return Some(hwnd);
+                if crate::win32::is_window_visible(hwnd) {
+                    return Some(hwnd);
+                }
+                fallback.get_or_insert(hwnd);
             }
             previous = Some(hwnd);
         }
     }
-    None
+    fallback
 }
 
 #[cfg(test)]

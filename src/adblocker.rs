@@ -31,11 +31,12 @@ use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumThreadWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
     GetClientRect, GetMenu, GetParent, GetWindow, GetWindowLongW, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsZoomed, SW_HIDE,
-    SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPlacement, SetWindowPos,
-    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WS_DLGFRAME, WS_EX_NOACTIVATE,
-    WS_MAXIMIZE, WS_POPUP, WS_THICKFRAME,
+    GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsZoomed,
+    SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowLongW, SetWindowPlacement, SetWindowPos, ShowWindow, ShowWindowAsync,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WS_DLGFRAME, WS_EX_NOACTIVATE, WS_MAXIMIZE,
+    WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::BOOL;
 
@@ -45,7 +46,8 @@ use crate::process_watcher::{
     find_kakaotalk_main_hwnd, find_kakaotalk_process, kakaotalk_process_image,
 };
 use crate::win32::{
-    PhysicalCoordinates, class_name, is_qt6_window_class, is_window_visible, window_text,
+    PhysicalCoordinates, class_name, is_hung_app_window, is_in_modal_loop, is_qt6_window_class,
+    is_window_cloaked, is_window_visible, window_text,
 };
 
 // The bottom ad strip is covered by shrinking the main-view height by 31 px;
@@ -62,6 +64,13 @@ const DIRECT_BANNER_HEIGHT_TOLERANCE_PX: i32 = 2;
 const DIRECT_BANNER_MIN_WIDTH_RATIO: f32 = 0.70;
 const DIRECT_BANNER_BOTTOM_TOLERANCE_PX: i32 = 12;
 const QT_BANNER_LAYOUT_GRACE: Duration = Duration::from_millis(300);
+const QT_CROP_MIN_LOGICAL_DIM: i32 = 160;
+// Default launch and minimum client sizes (logical px) for the Qt6 KakaoTalk
+// main window. Only windows matching one of these stock sizes are auto-expanded
+// vertically by the removed banner height; custom user-resized windows are left
+// untouched.
+const QT_DEFAULT_CLIENT_SIZES: [(i32, i32); 2] = [(400, 654), (400, 500)];
+const QT_DEFAULT_SIZE_TOLERANCE_PX: i32 = 2;
 
 const POPUP_MIN_DIM: i32 = 80;
 const POPUP_MAX_DIM: i32 = 900;
@@ -100,9 +109,17 @@ struct QtWindowCrop {
     corner_diameter: i32,
     last_banner_seen: Instant,
     caption: Option<QtCaptionAdjustment>,
+    normal_expansion: Option<QtNormalHeightExpansion>,
     maximized_layout: Option<QtMaximizedLayout>,
     restore_dwm_frame: bool,
     restore_dwm_corner: Option<DWM_WINDOW_CORNER_PREFERENCE>,
+}
+
+#[derive(Clone, Copy)]
+struct QtNormalHeightExpansion {
+    added_height: i32,
+    expanded_height: i32,
+    dpi: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -135,6 +152,7 @@ struct QtBannerGeometry {
     crop: RECT,
     client_screen: RECT,
     height: i32,
+    #[cfg(test)]
     full_window: RECT,
     dpi: u32,
     aligned: bool,
@@ -173,6 +191,7 @@ pub struct AdBlocker {
     main_hwnd: Option<HWND>,
     original: HashMap<isize, WindowState>,
     qt_crop: Option<QtWindowCrop>,
+    qt_default_size_handled: HashSet<(isize, u32)>,
     qt_frame_dirty: bool,
 }
 
@@ -189,6 +208,7 @@ impl AdBlocker {
             main_hwnd: None,
             original: HashMap::new(),
             qt_crop: None,
+            qt_default_size_handled: HashSet::new(),
             qt_frame_dirty: true,
         }
     }
@@ -202,6 +222,7 @@ impl AdBlocker {
         self.restore_qt_crop();
         self.main_hwnd = None;
         self.original.clear();
+        self.qt_default_size_handled.clear();
     }
 
     pub fn has_pending_restore(&self) -> bool {
@@ -219,6 +240,8 @@ impl AdBlocker {
             || window_pid(owner) != crop.pid
             || !is_window_visible(owner)
             || is_iconic(owner)
+            || is_window_cloaked(owner)
+            || is_hung_app_window(owner)
         {
             return None;
         }
@@ -265,20 +288,58 @@ impl AdBlocker {
         self.apply(main, pid);
     }
 
+    fn prune_dead_original(&mut self) {
+        self.original.retain(|&raw, state| {
+            let hwnd = HWND(raw as *mut c_void);
+            is_window(hwnd) && window_pid(hwnd) == state.pid
+        });
+        self.qt_default_size_handled.retain(|&(raw, pid)| {
+            let hwnd = HWND(raw as *mut c_void);
+            is_window(hwnd) && window_pid(hwnd) == pid
+        });
+    }
+
     fn apply(&mut self, main: Option<HWND>, pid: u32) {
         let Some(client) = kakaotalk_process_image(pid) else {
             return;
         };
 
+        self.prune_dead_original();
         let cfg = self.config.read().unwrap().clone();
 
         if client == KakaoTalkClient::Qt6 {
             if !cfg.ad_block_banner {
                 self.restore_qt_crop();
                 self.restore_matching(|kind| kind == RestoreKind::QtBanner);
-            } else if let Some(main) =
-                main.filter(|hwnd| !is_iconic(*hwnd) && is_window_visible(*hwnd))
-            {
+            } else if let Some(main) = main {
+                if !is_window_visible(main) || is_iconic(main) || is_window_cloaked(main) {
+                    // Keep the grace window fresh across hide/minimize/virtual-desktop
+                    // transitions so restoring the window does not immediately thrash
+                    // the crop before Qt finishes repositioning the banner.
+                    if let Some(crop) = self
+                        .qt_crop
+                        .as_mut()
+                        .filter(|crop| crop.hwnd == main && crop.pid == pid)
+                    {
+                        crop.last_banner_seen = Instant::now();
+                    }
+                    return;
+                }
+                if is_hung_app_window(main) {
+                    return;
+                }
+                if is_in_modal_loop(main) {
+                    // Never mutate styles, regions, or placement while KakaoTalk is in a
+                    // native move/size or menu modal loop.
+                    if let Some(crop) = self
+                        .qt_crop
+                        .as_mut()
+                        .filter(|crop| crop.hwnd == main && crop.pid == pid)
+                    {
+                        crop.last_banner_seen = Instant::now();
+                    }
+                    return;
+                }
                 self.apply_qt_banner(main, pid);
             }
             return;
@@ -292,7 +353,12 @@ impl AdBlocker {
 
         // Resizing a hidden CEF pane leaves it black on restore. Defer
         // changes to the main layout until KakaoTalk shows the window.
-        let Some(main) = main.filter(|hwnd| !is_iconic(*hwnd) && is_window_visible(*hwnd)) else {
+        let Some(main) = main.filter(|hwnd| {
+            !is_iconic(*hwnd)
+                && is_window_visible(*hwnd)
+                && !is_window_cloaked(*hwnd)
+                && !is_hung_app_window(*hwnd)
+        }) else {
             return;
         };
 
@@ -334,17 +400,22 @@ impl AdBlocker {
             || !self.config.read().is_ok_and(|config| config.ad_block_banner)
             || !is_window_visible(hwnd)
             || is_iconic(hwnd)
+            || is_window_cloaked(hwnd)
+            || is_hung_app_window(hwnd)
+            || is_in_modal_loop(hwnd)
             // SAFETY: IsZoomed only reads the verified main window's state.
             || unsafe { IsZoomed(hwnd).as_bool() }
         {
             return;
         }
 
+        // SAFETY: GetDpiForWindow reads the verified Qt main HWND's DPI.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
         // Before shrinking, clip to the intersection of the old and new client areas.
         // Growing can keep the old clip until the actual new banner position is known.
         let before = crop.bounds;
         let safe = qt_resize_preview(before, current, desired);
-        if safe.left >= safe.right || safe.top >= safe.bottom {
+        if !is_valid_qt_crop(&safe, dpi) {
             return;
         }
         if safe != before {
@@ -373,6 +444,10 @@ impl AdBlocker {
             && set_qt_window_region(hwnd, before, crop.corner_diameter, false)
         {
             crop.bounds = before;
+            self.qt_crop = Some(crop);
+        } else if resized.is_ok() {
+            // The user explicitly resized the window, so keep their size on restore.
+            crop.normal_expansion = None;
             self.qt_crop = Some(crop);
         }
         self.apply_qt_banner(hwnd, crop.pid);
@@ -418,14 +493,16 @@ impl AdBlocker {
         }
 
         let (kind, bounds) = window_region(hwnd);
+        let owns_crop = self
+            .qt_crop
+            .is_some_and(|saved| saved.hwnd == hwnd && saved.pid == pid);
         let owns_region = self
             .qt_crop
             .is_some_and(|saved| saved.region() == (kind, bounds));
-        // Windows can asynchronously replace our region with a full frame after
-        // the DWM policy changes or the window is resized. Reapply only to a main
-        // window we were already cropping, and leave unrelated regions alone.
-        let reset_to_full_frame = self.qt_crop.is_some() && bounds == banner.full_window;
-        if kind != RGN_ERROR && !owns_region && !reset_to_full_frame {
+        // Only skip a pre-existing region on a window we have never cropped.
+        // Once we own the crop, always re-sync if Windows scaled, emptied
+        // (NULLREGION), or reset our region (e.g., on DPI change or DWM reset).
+        if !owns_crop && kind != RGN_ERROR {
             debug!("skipping unknown Qt region {kind:?}/{bounds:?}");
             return;
         }
@@ -441,6 +518,7 @@ impl AdBlocker {
             corner_diameter: 0,
             last_banner_seen: Instant::now(),
             caption: None,
+            normal_expansion: None,
             maximized_layout: None,
             restore_dwm_frame: false,
             restore_dwm_corner: None,
@@ -471,10 +549,14 @@ impl AdBlocker {
             };
             ((logical_diameter * banner.dpi + 48) / 96) as i32
         };
+        let hwnd_key = (hwnd.0 as isize, pid);
+        let should_check_default_size =
+            !maximized && crop.normal_expansion.is_none() && !self.qt_default_size_handled.contains(&hwnd_key);
         if !maximized
             && !dwm_frame_enabled
             && corner_to_disable.is_none()
             && !adjust_caption
+            && !should_check_default_size
             && owns_region
             && bounds == banner.crop
             && crop.corner_diameter == corner_diameter
@@ -513,6 +595,10 @@ impl AdBlocker {
                 }
             }
         }
+        if !is_valid_qt_crop(&banner.crop, banner.dpi) {
+            self.restore_qt_crop();
+            return;
+        }
         if let Some(preference) = corner_to_disable {
             if !set_dwm_corner_preference(hwnd, DWMWCP_DONOTROUND) {
                 self.restore_qt_crop();
@@ -520,6 +606,18 @@ impl AdBlocker {
             }
             crop.restore_dwm_corner.get_or_insert(preference);
             self.qt_crop = Some(crop);
+        }
+
+        if should_check_default_size {
+            self.qt_default_size_handled.insert(hwnd_key);
+            if is_qt_default_client_size(&banner.client_screen, banner.dpi)
+                && let Some(expansion) = expand_qt_normal_height(hwnd, banner.height, banner.dpi)
+            {
+                crop.normal_expansion = Some(expansion);
+                crop.last_banner_seen = Instant::now();
+                self.qt_crop = Some(crop);
+                banner.crop.bottom += expansion.added_height;
+            }
         }
 
         if maximized
@@ -555,34 +653,82 @@ impl AdBlocker {
     }
 
     fn restore_qt_crop(&mut self) {
-        let Some(crop) = self.qt_crop else { return };
+        let Some(mut crop) = self.qt_crop else { return };
         if window_pid(crop.hwnd) == crop.pid
             && kakaotalk_process_image(crop.pid) == Some(KakaoTalkClient::Qt6)
         {
-            let owns_region = window_region(crop.hwnd) == crop.region();
-            if let Some(layout) = crop.maximized_layout.filter(|layout| layout.expanded)
-                && !restore_qt_maximized_bounds(crop.hwnd, layout)
-            {
+            if is_hung_app_window(crop.hwnd) {
                 return;
             }
-            if let Some(caption) = crop.caption
-                && adjust_qt_caption(crop.hwnd, Some(caption), caption.dpi).is_none()
-            {
-                return;
-            }
-            if owns_region {
-                // SAFETY: The saved Qt window still has our crop. A null region
-                // restores its original bounds, including while the window is hidden.
-                if unsafe { SetWindowRgn(crop.hwnd, None, is_window_visible(crop.hwnd)) } == 0 {
-                    return;
+            let mut failed = false;
+
+            if let Some(layout) = crop.maximized_layout.filter(|layout| layout.expanded) {
+                if restore_qt_maximized_bounds(crop.hwnd, layout) {
+                    crop.maximized_layout = None;
+                } else {
+                    failed = true;
                 }
             }
-            if crop.restore_dwm_frame && !set_dwm_frame_policy(crop.hwnd, DWMNCRP_USEWINDOWSTYLE) {
-                return;
+
+            if let Some(expansion) = crop.normal_expansion {
+                match restore_qt_normal_height(crop.hwnd, expansion) {
+                    NormalHeightRestore::Restored => {
+                        crop.normal_expansion = None;
+                        self.qt_default_size_handled
+                            .remove(&(crop.hwnd.0 as isize, crop.pid));
+                    }
+                    NormalHeightRestore::UserResized => {
+                        crop.normal_expansion = None;
+                    }
+                    NormalHeightRestore::Failed => {
+                        failed = true;
+                    }
+                }
             }
-            if let Some(preference) = crop.restore_dwm_corner
-                && !set_dwm_corner_preference(crop.hwnd, preference)
-            {
+
+            if let Some(caption) = crop.caption {
+                // SAFETY: GetDpiForWindow reads the verified Qt main HWND's current DPI.
+                let current_dpi = unsafe { GetDpiForWindow(crop.hwnd) };
+                let dpi = if current_dpi != 0 {
+                    current_dpi
+                } else {
+                    caption.dpi
+                };
+                if adjust_qt_caption(crop.hwnd, Some(caption), dpi).is_some() {
+                    crop.caption = None;
+                } else {
+                    failed = true;
+                }
+            }
+
+            // Always clear any active region on a window we cropped, even if Windows
+            // scaled or replaced it (e.g., NULLREGION or DPI change).
+            if window_region(crop.hwnd).0 != RGN_ERROR {
+                // SAFETY: We previously installed a region on this Qt main window; a null
+                // region restores its full bounds, including while the window is hidden.
+                if unsafe { SetWindowRgn(crop.hwnd, None, is_window_visible(crop.hwnd)) } == 0 {
+                    failed = true;
+                }
+            }
+
+            if crop.restore_dwm_frame {
+                if set_dwm_frame_policy(crop.hwnd, DWMNCRP_USEWINDOWSTYLE) {
+                    crop.restore_dwm_frame = false;
+                } else {
+                    failed = true;
+                }
+            }
+
+            if let Some(preference) = crop.restore_dwm_corner {
+                if set_dwm_corner_preference(crop.hwnd, preference) {
+                    crop.restore_dwm_corner = None;
+                } else {
+                    failed = true;
+                }
+            }
+
+            if failed {
+                self.qt_crop = Some(crop);
                 return;
             }
         }
@@ -646,16 +792,11 @@ impl AdBlocker {
                 }
                 RestoreKind::HiddenWindow => {
                     let cmd = if state.visible { SW_SHOW } else { SW_HIDE };
-                    // SAFETY: `hwnd` is live and ShowWindow accepts any valid
-                    // HWND. Restore hidden ad windows only after resized panes
-                    // are back to their original size, so compositor-backed
-                    // ad children do not paint over the expanded main view.
-                    let _ = unsafe { ShowWindow(hwnd, cmd) };
+                    show_window_safe(hwnd, state.pid, cmd);
                     update_window(hwnd);
                 }
                 RestoreKind::HiddenPopup => {
-                    // SAFETY: The owned window belongs to the verified KakaoTalk PID.
-                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    show_window_safe(hwnd, state.pid, SW_SHOWNOACTIVATE);
                 }
                 RestoreKind::QtBanner => {
                     let command = if state.visible {
@@ -663,8 +804,7 @@ impl AdBlocker {
                     } else {
                         SW_HIDE
                     };
-                    // SAFETY: The owned Qt window belongs to the verified KakaoTalk PID.
-                    let _ = unsafe { ShowWindow(hwnd, command) };
+                    show_window_safe(hwnd, state.pid, command);
                 }
             }
         }
@@ -678,7 +818,7 @@ impl AdBlocker {
 
     fn locate_main_window(&mut self) -> Option<HWND> {
         if let Some(h) = self.main_hwnd {
-            if is_window(h) {
+            if is_window(h) && kakaotalk_process_image(window_pid(h)).is_some() {
                 return Some(h);
             }
         }
@@ -833,10 +973,7 @@ impl AdBlocker {
                 if kind == RestoreKind::QtBanner {
                     debug!("hiding Qt6 banner hwnd={:?}", hwnd.0);
                 }
-                // SAFETY: `hwnd` is live and this is the documented way to
-                // hide a child/top-level window without clipping the CEF
-                // compositor tree into a black frame.
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                show_window_safe(hwnd, pid, SW_HIDE);
                 if kind == RestoreKind::HiddenWindow
                     && let Some(main) = self.main_hwnd
                 {
@@ -962,16 +1099,18 @@ fn find_qt_banner(
         let right = client.right.clamp(0, full_window.right);
         let top = client.top.max(0);
         let bottom = qt_banner_cutoff(client_screen.bottom, &ad_rect, aligned) - main_rect.top;
-        (left < right && top < bottom).then_some(QtBannerGeometry {
+        let crop = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        is_valid_qt_crop(&crop, dpi).then_some(QtBannerGeometry {
             hwnd,
-            crop: RECT {
-                left,
-                top,
-                right,
-                bottom,
-            },
+            crop,
             client_screen,
             height: ad_rect.bottom - ad_rect.top,
+            #[cfg(test)]
             full_window,
             dpi,
             aligned,
@@ -1046,6 +1185,9 @@ fn relative_rect(screen: RECT, window: RECT) -> RECT {
 }
 
 fn expand_qt_maximized_client(hwnd: HWND, target: RECT, native_window: RECT, dpi: u32) -> bool {
+    if !is_window_visible(hwnd) || is_iconic(hwnd) || is_hung_app_window(hwnd) {
+        return false;
+    }
     let style = get_style(hwnd) as u32;
     if style & WS_MAXIMIZE.0 == 0 {
         return false;
@@ -1069,6 +1211,7 @@ fn expand_qt_maximized_client(hwnd: HWND, target: RECT, native_window: RECT, dpi
         )
         .is_err()
             || GetWindowPlacement(hwnd, &mut placement).is_err()
+            || placement.showCmd != SW_SHOWMAXIMIZED.0 as u32
             || SetWindowLongW(hwnd, GWL_STYLE, normal_style as i32) == 0
         {
             return false;
@@ -1080,13 +1223,18 @@ fn expand_qt_maximized_client(hwnd: HWND, target: RECT, native_window: RECT, dpi
         let positioned = place_qt_maximized_window(hwnd, bounds);
         let zoom_style = get_style(hwnd) as u32 | WS_MAXIMIZE.0;
         let zoomed = SetWindowLongW(hwnd, GWL_STYLE, zoom_style as i32) != 0;
-        let placed = SetWindowPlacement(hwnd, &placement).is_ok();
+        let placed = is_window_visible(hwnd)
+            && IsZoomed(hwnd).as_bool()
+            && SetWindowPlacement(hwnd, &placement).is_ok();
         if positioned && zoomed && placed && qt_client_screen_rect(hwnd) == Some(target) {
             return true;
         }
 
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, (get_style(hwnd) as u32 | WS_MAXIMIZE.0) as i32);
         let _ = place_qt_maximized_window(hwnd, native_window);
-        let _ = SetWindowPlacement(hwnd, &placement);
+        if is_window_visible(hwnd) && IsZoomed(hwnd).as_bool() {
+            let _ = SetWindowPlacement(hwnd, &placement);
+        }
         false
     }
 }
@@ -1209,7 +1357,7 @@ fn adjust_qt_caption(hwnd: HWND, restore: Option<QtCaptionAdjustment>, dpi: u32)
         unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
     }
 
-    let frame_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    let frame_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
     let refresh = || {
         // SAFETY: The arguments request a frame recalculation at the current position and size.
         unsafe {
@@ -1257,11 +1405,22 @@ fn adjust_qt_caption(hwnd: HWND, restore: Option<QtCaptionAdjustment>, dpi: u32)
             }
             return Some(shift);
         }
-        if let Some(saved) = restore {
-            // The saved normal placement still includes the earlier compensation.
-            placement.rcNormalPosition.top += (saved.top_shift * dpi as i32) / saved.dpi as i32;
-            // SAFETY: `placement` came from GetWindowPlacement for this HWND.
-            unsafe { SetWindowPlacement(hwnd, &placement) }.ok()?;
+        if let Some(saved) = restore
+            && saved.top_shift != 0
+            && saved.dpi != 0
+            && is_window_visible(hwnd)
+        {
+            // SAFETY: Both queries read the verified Qt main window's state.
+            let matches_show_cmd = unsafe {
+                (IsZoomed(hwnd).as_bool() && placement.showCmd == SW_SHOWMAXIMIZED.0 as u32)
+                    || (IsIconic(hwnd).as_bool() && placement.showCmd == SW_SHOWMINIMIZED.0 as u32)
+            };
+            if matches_show_cmd {
+                // The saved normal placement still includes the earlier compensation.
+                placement.rcNormalPosition.top += (saved.top_shift * dpi as i32) / saved.dpi as i32;
+                // SAFETY: `placement` came from GetWindowPlacement for this HWND and its showCmd matches.
+                unsafe { SetWindowPlacement(hwnd, &placement) }.ok()?;
+            }
         }
         Some(0)
     })();
@@ -1331,6 +1490,169 @@ fn set_dwm_corner_preference(hwnd: HWND, preference: DWM_WINDOW_CORNER_PREFERENC
         )
     }
     .is_ok()
+}
+
+fn is_qt_default_client_size(client: &RECT, dpi: u32) -> bool {
+    if dpi == 0 {
+        return false;
+    }
+    let to_logical = |pixels: i32| {
+        let pixels = i64::from(pixels);
+        (pixels * 96 + i64::from(dpi / 2)) / i64::from(dpi)
+    };
+    let width = to_logical(client.right - client.left);
+    let height = to_logical(client.bottom - client.top);
+    QT_DEFAULT_CLIENT_SIZES.iter().any(|&(default_w, default_h)| {
+        (width - i64::from(default_w)).abs() <= i64::from(QT_DEFAULT_SIZE_TOLERANCE_PX)
+            && (height - i64::from(default_h)).abs() <= i64::from(QT_DEFAULT_SIZE_TOLERANCE_PX)
+    })
+}
+
+fn expand_qt_normal_height(
+    hwnd: HWND,
+    banner_height: i32,
+    dpi: u32,
+) -> Option<QtNormalHeightExpansion> {
+    if banner_height <= 0 || dpi == 0 {
+        return None;
+    }
+    let _coordinates = PhysicalCoordinates::enter()?;
+    // SAFETY: Both queries read the verified Qt main window's state.
+    if !is_window_visible(hwnd)
+        || is_iconic(hwnd)
+        || unsafe { IsZoomed(hwnd).as_bool() }
+        || is_hung_app_window(hwnd)
+    {
+        return None;
+    }
+    let outer = window_rect(hwnd)?;
+    let outer_width = outer.right - outer.left;
+    let outer_height = outer.bottom - outer.top;
+    if outer_width <= 0 || outer_height <= 0 {
+        return None;
+    }
+    let mut target_height = outer_height + banner_height;
+    if let Some(work) = monitor_work_area(hwnd) {
+        let max_height = (work.bottom - work.top) + banner_height;
+        target_height = target_height.min(max_height);
+    }
+    if target_height <= outer_height {
+        return None;
+    }
+    // SAFETY: Expand the verified Qt main window vertically by the removed banner height
+    // without moving it or changing activation/Z-order.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            outer_width,
+            target_height,
+            SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        )
+    }
+    .ok()?;
+    let actual = window_rect(hwnd)?;
+    let actual_height = actual.bottom - actual.top;
+    let added_height = actual_height - outer_height;
+    (added_height > 0).then_some(QtNormalHeightExpansion {
+        added_height,
+        expanded_height: actual_height,
+        dpi,
+    })
+}
+
+enum NormalHeightRestore {
+    Restored,
+    UserResized,
+    Failed,
+}
+
+fn restore_qt_normal_height(
+    hwnd: HWND,
+    expansion: QtNormalHeightExpansion,
+) -> NormalHeightRestore {
+    let Some(_coordinates) = PhysicalCoordinates::enter() else {
+        return NormalHeightRestore::Failed;
+    };
+    // SAFETY: Both queries read the verified Qt main window's state.
+    if unsafe { IsZoomed(hwnd).as_bool() } || is_iconic(hwnd) {
+        return NormalHeightRestore::UserResized;
+    }
+    let Some(outer) = window_rect(hwnd) else {
+        return NormalHeightRestore::Failed;
+    };
+    let current_width = outer.right - outer.left;
+    let current_height = outer.bottom - outer.top;
+    // SAFETY: GetDpiForWindow reads the verified Qt main HWND's current DPI.
+    let current_dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if current_dpi != 0 {
+        current_dpi
+    } else {
+        expansion.dpi
+    };
+    let scale = |pixels: i32| -> i32 {
+        if expansion.dpi == 0 {
+            pixels
+        } else {
+            ((i64::from(pixels) * i64::from(dpi) + i64::from(expansion.dpi / 2))
+                / i64::from(expansion.dpi)) as i32
+        }
+    };
+    let expected_height = scale(expansion.expanded_height);
+    let tolerance = scale(QT_DEFAULT_SIZE_TOLERANCE_PX).max(2);
+    if (current_height - expected_height).abs() > tolerance {
+        return NormalHeightRestore::UserResized;
+    }
+    let restored_height = current_height - scale(expansion.added_height);
+    if current_width <= 0 || restored_height <= 0 {
+        return NormalHeightRestore::UserResized;
+    }
+    // SAFETY: Restore only the height added for the removed banner without changing
+    // position, activation, or Z-order.
+    if unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            current_width,
+            restored_height,
+            SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        )
+    }
+    .is_ok()
+    {
+        NormalHeightRestore::Restored
+    } else {
+        NormalHeightRestore::Failed
+    }
+}
+
+fn is_valid_qt_crop(crop: &RECT, dpi: u32) -> bool {
+    if dpi == 0 || crop.left < 0 || crop.top < 0 {
+        return false;
+    }
+    let width = crop.right - crop.left;
+    let height = crop.bottom - crop.top;
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let to_logical = |pixels: i32| (i64::from(pixels) * 96 + i64::from(dpi / 2)) / i64::from(dpi);
+    to_logical(width) >= i64::from(QT_CROP_MIN_LOGICAL_DIM)
+        && to_logical(height) >= i64::from(QT_CROP_MIN_LOGICAL_DIM)
+}
+
+fn show_window_safe(hwnd: HWND, pid: u32, cmd: SHOW_WINDOW_CMD) {
+    if pid == std::process::id() {
+        // SAFETY: Same-process window (e.g., unit tests); ShowWindow applies synchronously.
+        let _ = unsafe { ShowWindow(hwnd, cmd) };
+    } else {
+        // SAFETY: ShowWindowAsync posts the visibility change without blocking on the
+        // target process's UI thread, avoiding cross-process deadlocks.
+        let _ = unsafe { ShowWindowAsync(hwnd, cmd) };
+    }
 }
 
 fn qt_resize_preview(mut clip: RECT, current: RECT, desired: RECT) -> RECT {
@@ -1764,6 +2086,13 @@ mod tests {
         }
 
         blocker.apply_all();
+        for _ in 0..20 {
+            if !is_window_visible(banner) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        blocker.apply_all();
         let hidden_with_main_visible = !is_window_visible(banner) && is_window_visible(main);
         let applied = window_region(main);
         let applied_style = get_style(main) as u32;
@@ -1779,6 +2108,12 @@ mod tests {
         let after_frame_reset = window_region(main);
         config.write().unwrap().ad_block_banner = false;
         blocker.apply_for_pid(pid);
+        for _ in 0..20 {
+            if is_window_visible(banner) == was_visible {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let restored = window_region(main);
         let restored_dwm_frame = dwm_frame_enabled(main);
         let restored_dwm_corner = dwm_corner_preference(main);
@@ -1844,6 +2179,39 @@ mod tests {
             restored_dwm_corner, original_dwm_corner,
             "the original DWM corner preference should return"
         );
+    }
+
+    #[test]
+    fn qt_default_client_size_matches_stock_and_minimum_sizes_across_dpi() {
+        // Stock default (400x654) and minimum (400x500) at 96 DPI (100%).
+        assert!(is_qt_default_client_size(&rect(1080, 446, 1480, 1100), 96));
+        assert!(is_qt_default_client_size(&rect(1080, 446, 1480, 946), 96));
+        // Within +/-2 logical px rounding tolerance.
+        assert!(is_qt_default_client_size(&rect(0, 0, 401, 655), 96));
+        assert!(is_qt_default_client_size(&rect(0, 0, 399, 499), 96));
+        // 120 DPI (125%) and 144 DPI (150%).
+        assert!(is_qt_default_client_size(&rect(0, 0, 500, 818), 120));
+        assert!(is_qt_default_client_size(&rect(0, 0, 600, 981), 144));
+        assert!(is_qt_default_client_size(&rect(0, 0, 600, 750), 144));
+        // Already expanded (+100 logical px) or custom user-resized sizes must not match.
+        assert!(!is_qt_default_client_size(&rect(0, 0, 400, 754), 96));
+        assert!(!is_qt_default_client_size(&rect(0, 0, 400, 600), 96));
+        assert!(!is_qt_default_client_size(&rect(0, 0, 450, 654), 96));
+        assert!(!is_qt_default_client_size(&rect(0, 0, 500, 800), 96));
+        assert!(!is_qt_default_client_size(&rect(0, 0, 600, 1131), 144));
+        assert!(!is_qt_default_client_size(&rect(0, 0, 400, 654), 0));
+    }
+
+    #[test]
+    fn qt_crop_rejects_degenerate_and_tiny_regions_across_dpi() {
+        assert!(is_valid_qt_crop(&rect(8, 8, 408, 562), 96));
+        assert!(is_valid_qt_crop(&rect(12, 12, 612, 843), 144));
+        assert!(!is_valid_qt_crop(&rect(8, 8, 9, 562), 96));
+        assert!(!is_valid_qt_crop(&rect(8, 8, 408, 9), 96));
+        assert!(!is_valid_qt_crop(&rect(8, 8, 100, 100), 96));
+        assert!(!is_valid_qt_crop(&rect(12, 12, 200, 200), 144));
+        assert!(!is_valid_qt_crop(&rect(-1, 8, 408, 562), 96));
+        assert!(!is_valid_qt_crop(&rect(8, 8, 408, 562), 0));
     }
 
     #[test]

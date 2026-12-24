@@ -8,10 +8,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_OWNER, GetCursorPos, GetSystemMetrics,
-    GetWindow, GetWindowRect, IDC_SIZENS, IDC_SIZEWE, IsWindow, IsZoomed, LWA_ALPHA, LoadCursorW,
-    MA_NOACTIVATE, MINMAXINFO, RegisterClassW, SM_CXMAXTRACK, SM_CXMINTRACK, SM_CYMAXTRACK,
-    SM_CYMINTRACK, SM_SWAPBUTTON, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetSystemMetrics, GetWindowRect,
+    IDC_SIZENS, IDC_SIZEWE, IsIconic, IsWindow, IsZoomed, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    MINMAXINFO, RegisterClassW, SM_CXMAXTRACK, SM_CXMINTRACK, SM_CYMAXTRACK, SM_CYMINTRACK,
+    SM_SWAPBUTTON, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowPos, WM_CANCELMODE, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WNDCLASSW, WNDPROC, WS_EX_LAYERED,
@@ -20,7 +20,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::adblocker::QtVisibleFrame;
-use crate::win32::PhysicalCoordinates;
+use crate::win32::{
+    OverlayZOrder, PhysicalCoordinates, is_hung_app_window, is_window_cloaked, is_window_visible,
+    overlay_z_order,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum ResizeEdge {
@@ -170,7 +173,11 @@ impl ResizeGrip {
         })
     }
 
-    pub fn sync(&mut self, frame: Option<QtVisibleFrame>) {
+    pub fn hwnd(&self) -> Option<HWND> {
+        self.window.map(|(hwnd, _)| hwnd)
+    }
+
+    pub fn sync(&mut self, frame: Option<QtVisibleFrame>, own_overlays: &[HWND]) {
         let Some(target) = frame
             .filter(|frame| frame.can_resize)
             .map(|frame| ResizeTarget::from_frame(frame, self.edge))
@@ -183,45 +190,71 @@ impl ResizeGrip {
             self.clear();
             return;
         };
-        let hwnd = if let Some((hwnd, old)) = self.window
+        let (hwnd, target_changed) = if let Some((hwnd, old)) = self.window
             // SAFETY: IsWindow only checks whether our stored popup still exists.
             && old.owner == target.owner && unsafe { IsWindow(Some(hwnd)) }.as_bool()
         {
-            if old == target {
-                return;
-            }
-            hwnd
+            (hwnd, old != target)
         } else {
             self.clear();
-            let Ok(hwnd) = self.create(target.owner) else {
+            let Ok(hwnd) = self.create() else {
                 return;
             };
             self.window = Some((hwnd, target));
-            hwnd
+            set_edge_owner(self.edge, Some(target.owner));
+            (hwnd, true)
         };
 
+        let z_order = overlay_z_order(hwnd, target.owner, own_overlays);
+        if !target_changed && z_order == OverlayZOrder::AlreadyAligned {
+            return;
+        }
+
         let bounds = target.hit_area;
-        // SAFETY: The popup belongs to this GUI thread, and `bounds` are in physical screen pixels.
+        let (band_change, insert_after, mut flags) = match z_order {
+            OverlayZOrder::AlreadyAligned => (None, None, SWP_NOZORDER),
+            OverlayZOrder::InsertAfter { band_change, after } => {
+                (band_change, Some(after), Default::default())
+            }
+        };
+        if let Some(band) = band_change {
+            // SAFETY: Promote or demote our unowned popup's topmost band before inserting after a sibling.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(band),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
+            };
+        }
+        flags |= SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
+        // SAFETY: The unowned popup belongs to this GUI thread, and `bounds` are in physical screen pixels.
         let placed = unsafe {
             SetWindowPos(
                 hwnd,
-                None,
+                insert_after,
                 bounds.left,
                 bounds.top,
                 bounds.right - bounds.left,
                 bounds.bottom - bounds.top,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                flags,
             )
         };
         if placed.is_ok() {
             self.window = Some((hwnd, target));
+            set_edge_owner(self.edge, Some(target.owner));
         } else {
             self.clear();
         }
     }
 
-    fn create(&self, owner: HWND) -> Result<HWND> {
-        // SAFETY: The class is registered, and `owner` is the verified KakaoTalk main window.
+    fn create(&self) -> Result<HWND> {
+        // SAFETY: Unowned popup on the tray thread avoids cross-process GW_OWNER coupling
+        // that can deadlock KakaoTalk's UI thread during show/hide/restore transitions.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -232,7 +265,7 @@ impl ResizeGrip {
                 0,
                 0,
                 0,
-                Some(owner),
+                None,
                 None,
                 Some(self.instance),
                 None,
@@ -248,8 +281,9 @@ impl ResizeGrip {
     }
 
     fn clear(&mut self) {
+        set_edge_owner(self.edge, None);
         if let Some((hwnd, _)) = self.window.take() {
-            // SAFETY: This GUI thread owns the popup. Its owner may already have closed it.
+            // SAFETY: This GUI thread owns the unowned popup.
             let _ = unsafe { DestroyWindow(hwnd) };
         }
     }
@@ -295,16 +329,40 @@ struct ResizeDrag {
 
 thread_local! {
     static DRAG: Cell<Option<ResizeDrag>> = const { Cell::new(None) };
+    static EDGE_OWNERS: [Cell<Option<HWND>>; 4] = const { [Cell::new(None), Cell::new(None), Cell::new(None), Cell::new(None)] };
+}
+
+fn edge_index(edge: ResizeEdge) -> usize {
+    match edge {
+        ResizeEdge::Top => 0,
+        ResizeEdge::Bottom => 1,
+        ResizeEdge::Left => 2,
+        ResizeEdge::Right => 3,
+    }
+}
+
+fn set_edge_owner(edge: ResizeEdge, owner: Option<HWND>) {
+    EDGE_OWNERS.with(|owners| owners[edge_index(edge)].set(owner));
+}
+
+fn edge_owner(edge: ResizeEdge) -> Option<HWND> {
+    EDGE_OWNERS.with(|owners| owners[edge_index(edge)].get())
 }
 
 fn begin_drag(grip: HWND, edge: ResizeEdge) -> Option<ResizeDrag> {
     let _coordinates = PhysicalCoordinates::enter()?;
+    let owner = edge_owner(edge)?;
     let mut start = POINT::default();
     let mut bounds = RECT::default();
-    // SAFETY: The grip is owned by the verified Qt main window. All output pointers are live.
+    // SAFETY: Verify the tracked Qt main window is still live, visible, normal, and responsive.
     unsafe {
-        let owner = GetWindow(grip, GW_OWNER).ok()?;
-        if IsZoomed(owner).as_bool() {
+        if !IsWindow(Some(owner)).as_bool()
+            || !is_window_visible(owner)
+            || IsIconic(owner).as_bool()
+            || IsZoomed(owner).as_bool()
+            || is_window_cloaked(owner)
+            || is_hung_app_window(owner)
+        {
             return None;
         }
         GetCursorPos(&mut start).ok()?;

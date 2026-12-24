@@ -324,11 +324,30 @@ fn run_message_loop(
         if let Some(frame) = frame
             && (frame.is_some() || !resize_grip::drag_active() || !blocking)
         {
+            let mut own_overlays = Vec::with_capacity(5);
+            if let Some(hwnd) = outline.as_ref().and_then(WindowOutline::hwnd) {
+                own_overlays.push(hwnd);
+            }
+            for grip in resize_grips.iter().flatten() {
+                if let Some(hwnd) = grip.hwnd() {
+                    own_overlays.push(hwnd);
+                }
+            }
             if let Some(outline) = &mut outline {
-                outline.sync(frame);
+                outline.sync(frame, &own_overlays);
+                if let Some(hwnd) = outline.hwnd()
+                    && !own_overlays.contains(&hwnd)
+                {
+                    own_overlays.push(hwnd);
+                }
             }
             for grip in resize_grips.iter_mut().flatten() {
-                grip.sync(frame);
+                grip.sync(frame, &own_overlays);
+                if let Some(hwnd) = grip.hwnd()
+                    && !own_overlays.contains(&hwnd)
+                {
+                    own_overlays.push(hwnd);
+                }
             }
         }
 

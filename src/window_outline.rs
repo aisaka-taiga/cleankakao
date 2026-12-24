@@ -8,14 +8,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HTTRANSPARENT, IsWindow, RegisterClassW,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
-    ULW_ALPHA, UpdateLayeredWindow, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetWindowPos, ULW_ALPHA, UpdateLayeredWindow, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::adblocker::QtVisibleFrame;
-use crate::win32::PhysicalCoordinates;
+use crate::win32::{OverlayZOrder, PhysicalCoordinates, overlay_z_order};
 
 const OUTLINE_CLASS: PCWSTR = w!("CleanKakao.Qt6.Outline");
 
@@ -44,7 +44,11 @@ impl WindowOutline {
         })
     }
 
-    pub fn sync(&mut self, frame: Option<QtVisibleFrame>) {
+    pub fn hwnd(&self) -> Option<HWND> {
+        self.window.map(|(hwnd, _)| hwnd)
+    }
+
+    pub fn sync(&mut self, frame: Option<QtVisibleFrame>, own_overlays: &[HWND]) {
         let Some(frame) = frame else {
             self.clear();
             return;
@@ -53,25 +57,24 @@ impl WindowOutline {
             self.clear();
             return;
         };
-        let (hwnd, redraw) = if let Some((hwnd, old)) = self.window
+        let (hwnd, redraw, geometry_changed) = if let Some((hwnd, old)) = self.window
             // SAFETY: IsWindow only checks the lifetime of our stored popup.
             && old.owner == frame.owner && unsafe { IsWindow(Some(hwnd)) }.as_bool()
         {
-            if old.bounds == frame.bounds
-                && old.corner_diameter == frame.corner_diameter
-                && old.dpi == frame.dpi
-            {
-                return;
-            }
+            let geometry_changed = old.bounds != frame.bounds
+                || old.corner_diameter != frame.corner_diameter
+                || old.dpi != frame.dpi;
             (
                 hwnd,
                 dimensions(old) != dimensions(frame)
                     || old.corner_diameter != frame.corner_diameter
                     || old.dpi != frame.dpi,
+                geometry_changed,
             )
         } else {
             self.clear();
-            // SAFETY: This popup belongs to the tray thread and is owned by the verified Qt HWND.
+            // SAFETY: Unowned popup on the tray thread avoids cross-process GW_OWNER coupling
+            // that can deadlock KakaoTalk's UI thread during show/hide/restore transitions.
             let Ok(hwnd) = (unsafe {
                 CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -82,7 +85,7 @@ impl WindowOutline {
                     0,
                     0,
                     0,
-                    Some(frame.owner),
+                    None,
                     None,
                     Some(self.instance),
                     None,
@@ -91,8 +94,13 @@ impl WindowOutline {
                 return;
             };
             self.window = Some((hwnd, frame));
-            (hwnd, true)
+            (hwnd, true, true)
         };
+
+        let z_order = overlay_z_order(hwnd, frame.owner, own_overlays);
+        if !geometry_changed && z_order == OverlayZOrder::AlreadyAligned {
+            return;
+        }
 
         let padding = ((8 * frame.dpi + 48) / 96).max(1) as i32;
         let origin = POINT {
@@ -103,18 +111,30 @@ impl WindowOutline {
             self.clear();
             return;
         }
-        // SAFETY: Move and show only our popup without taking focus or changing the owner's Z order.
-        let positioned = unsafe {
-            SetWindowPos(
-                hwnd,
-                None,
-                origin.x,
-                origin.y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-            )
+        let (band_change, insert_after, mut flags) = match z_order {
+            OverlayZOrder::AlreadyAligned => (None, None, SWP_NOZORDER),
+            OverlayZOrder::InsertAfter { band_change, after } => {
+                (band_change, Some(after), Default::default())
+            }
         };
+        if let Some(band) = band_change {
+            // SAFETY: Promote or demote our unowned popup's topmost band before inserting after a sibling.
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(band),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
+            };
+        }
+        flags |= SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
+        // SAFETY: Move and show only our unowned popup without taking focus.
+        let positioned =
+            unsafe { SetWindowPos(hwnd, insert_after, origin.x, origin.y, 0, 0, flags) };
         if positioned.is_ok() {
             self.window = Some((hwnd, frame));
         } else {
