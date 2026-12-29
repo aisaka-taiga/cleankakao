@@ -22,8 +22,8 @@ use windows::core::{PCWSTR, PWSTR, w};
 
 const MAIN_HWND_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAIN_HWND_RETRY_INTERVAL: Duration = Duration::from_millis(500);
-const STARTUP_APPLY_WINDOW: Duration = Duration::from_secs(5);
-const STARTUP_APPLY_INTERVAL: Duration = Duration::from_millis(100);
+const STARTUP_APPLY_WINDOW: Duration = Duration::from_secs(15);
+const STARTUP_APPLY_INTERVAL: Duration = Duration::from_millis(250);
 const SHUTDOWN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const QT_WAIT_FOR_EXIT_MS: u32 = 5000;
 const SNAPSHOT_FALLBACK_POLLS: u32 = 3;

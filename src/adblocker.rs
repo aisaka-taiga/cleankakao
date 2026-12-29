@@ -67,7 +67,7 @@ const DIRECT_BANNER_HEIGHTS: [i32; 2] = [91, 100];
 const DIRECT_BANNER_HEIGHT_TOLERANCE_PX: i32 = 2;
 const DIRECT_BANNER_MIN_WIDTH_RATIO: f32 = 0.70;
 const DIRECT_BANNER_BOTTOM_TOLERANCE_PX: i32 = 12;
-const QT_BANNER_LAYOUT_GRACE: Duration = Duration::from_millis(300);
+const QT_BANNER_LAYOUT_GRACE: Duration = Duration::from_secs(3);
 const QT_CROP_MIN_LOGICAL_DIM: i32 = 160;
 // Default launch and minimum client sizes (logical px) for the Qt6 KakaoTalk
 // main window. Only windows matching one of these stock sizes are auto-expanded
@@ -393,6 +393,14 @@ impl AdBlocker {
         };
 
         if client == KakaoTalkClient::Qt6 {
+            if ad_block_popup {
+                for ad in find_popup_ads(main, pid) {
+                    self.remove_ad(&ad, pid);
+                }
+            } else {
+                self.restore_matching(|kind| kind == RestoreKind::HiddenPopup);
+            }
+
             if !ad_block_banner {
                 self.restore_qt_crop();
                 self.restore_matching(|kind| kind == RestoreKind::QtBanner);
@@ -2139,10 +2147,12 @@ unsafe extern "system" fn collect_popup(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let is_kakaotalk_ad_popup_shape = match class.as_str() {
         "EVA_Window" => title.is_empty() && parent.is_none(),
         "EVA_Window_Dblclk" => title.is_empty() && owned_by_main,
+        _ if is_qt6_window_class(&class) => title.is_empty(),
         _ => false,
     };
     let is_ad = (is_kakaotalk_ad_popup_shape && has_chrome_descendant(hwnd))
-        || is_corner_rich_popup(hwnd, &class, &title, &rect, popup_dpi);
+        || is_corner_rich_popup(hwnd, &class, &title, &rect, popup_dpi)
+        || is_qt6_corner_rich_popup(hwnd, &class, &title, &rect, popup_dpi);
     if !is_ad {
         return BOOL(1);
     }
@@ -2168,6 +2178,29 @@ fn is_corner_rich_popup(hwnd: HWND, class: &str, title: &str, rect: &RECT, dpi: 
             && window_text(child).is_empty()
             && window_rect(child).is_some_and(|content| is_rich_pop_content_rect(rect, &content))
     })
+}
+
+fn is_qt6_corner_rich_popup(hwnd: HWND, class: &str, title: &str, rect: &RECT, dpi: u32) -> bool {
+    if !is_qt6_window_class(class) || !title.is_empty() {
+        return false;
+    }
+    if !monitor_work_area(hwnd).is_some_and(|work| is_corner_anchored(&work, rect, dpi)) {
+        return false;
+    }
+    is_qt6_rich_pop_rect(rect, dpi)
+}
+
+fn is_qt6_rich_pop_rect(rect: &RECT, dpi: u32) -> bool {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let logical_w = (rect.right - rect.left) as f32 / scale;
+    let logical_h = (rect.bottom - rect.top) as f32 / scale;
+    if logical_w <= 0.0 || logical_h <= 0.0 {
+        return false;
+    }
+    let aspect = logical_w / logical_h;
+    (220.0..=450.0).contains(&logical_w)
+        && (150.0..=360.0).contains(&logical_h)
+        && (1.2..=1.8).contains(&aspect)
 }
 
 fn is_corner_anchored(work: &RECT, rect: &RECT, dpi: u32) -> bool {
